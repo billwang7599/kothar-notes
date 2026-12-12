@@ -6,7 +6,7 @@ import type { ExtensionView } from '@kothar/extension-api'
 import { startCore } from '@kothar/core/main'
 import type { Adapter, ClientMessage, CoreMessage, SessionOptions } from '@kothar/core/shared'
 import { sandboxingMachine } from '@kothar/core/test-machine'
-import home from '../home/index.ts'
+import home from '@kothar/extensions/home/index.ts'
 import {
   backlinksOf,
   createNotesExtension,
