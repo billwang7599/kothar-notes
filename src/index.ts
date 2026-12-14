@@ -279,6 +279,20 @@ export function titleFrom(body: string): string {
   return cut.slice(0, cut.lastIndexOf(' ') > 20 ? cut.lastIndexOf(' ') : MAX_TITLE).trim()
 }
 
+// An agent's note change, listed on the changes line under its reply (Kothar's host.changed): a new or edited note
+// opens in the Notes popup; a deleted one just says so. Kothar before the changes line has no host.changed, so this
+// does nothing there. (Typed here until the extension API that has it is the one this repo builds against.)
+type ChangeReport = { kind: string; label: string; detail?: string; panel?: string; action?: { name: string; value?: unknown } }
+function changedNote(host: ExtensionHost, chatId: string, note: Note, how: 'new' | 'edited' | 'deleted') {
+  const changed = (host as ExtensionHost & { changed?: (chatId: string, change: ChangeReport) => void }).changed
+  changed?.call(host, chatId, {
+    kind: 'note',
+    label: note.name,
+    detail: how,
+    ...(how !== 'deleted' && { panel: 'notes', action: { name: 'open', value: note.key } }),
+  })
+}
+
 // pollMs: how often an open popup looks for notes changed outside Kothar (tests shorten it).
 export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: { pollMs?: number; now?: () => number } = {}): Extension {
   const states = new Map<string, PopupState>()
@@ -954,7 +968,9 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
           const before = notesFor(host, caller.id)
           const saved = saveNote(host, caller.id, input)
           host.refresh()
-          return { saved: listedNote(saved), replaced: !!before.find((note) => note.key === saved.key) }
+          const replaced = !!before.find((note) => note.key === saved.key)
+          changedNote(host, caller.id, saved, replaced ? 'edited' : 'new')
+          return { saved: listedNote(saved), replaced }
         },
       },
       {
@@ -983,6 +999,7 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
           const body = editedBody(bodyOf(note), input)
           const saved = saveNote(host, caller.id, { name: note.name, description: note.description, body, scope: note.scope }, note, 'replace', true)
           host.refresh()
+          changedNote(host, caller.id, saved, 'edited')
           return { saved: listedNote(saved) }
         },
       },
@@ -1003,6 +1020,7 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
           const note = noteToDelete(notesFor(host, caller.id), name, scope)
           removeNote(host, note)
           host.refresh()
+          changedNote(host, caller.id, note, 'deleted')
           return { deleted: listedNote(note) }
         },
       },
