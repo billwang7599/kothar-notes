@@ -1,7 +1,7 @@
 {
   "id": "notes",
   "name": "Notes",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "author": "Kothar",
   "description": "Markdown notes, each shared with every space, some or none, in a popup over the chat with search, pins, tags and [[links]]. Agents use them only through tools.",
   "api": 1,
