@@ -32,6 +32,7 @@ export type Note = {
   // When the file was last changed and made (epoch ms; made falls back to changed where the disk doesn't keep it).
   edited?: number
   created?: number
+  size?: number
   // The file's own number on the disk, which stays when it's moved or renamed.
   id?: number
 }
@@ -49,6 +50,8 @@ const ATTACHMENT = /\.(png|jpe?g|gif|webp|svg|avif|bmp|pdf)$/i
 
 /** A name as its file has it: letters and digits of any script, dashes between. Latin letters lose their accents. */
 export const slugOf = (name: string) => {
+  // Most names are plain ASCII, and every link in every note is read this way.
+  if (!/[^\x00-\x7f]/.test(name)) return name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, MAX_SLUG)
   const plain = name
     .toLowerCase()
     .normalize('NFKD')
@@ -258,35 +261,77 @@ export function parsedAt(path: string, file: string, stat = statSync(path)): Par
   return parsed
 }
 
-/** Every note in a notes folder, each with the spaces it shows in. */
-export function notesIn(dir: string): Note[] {
-  return filesIn(dir).flatMap((file) => {
-    const path = join(dir, ...file.split('/'))
-    try {
-      const stat = statSync(path)
-      const { name, description, pinned, spaces = 'all' } = parsedAt(path, file, stat)
-      const folder = folderOf(file)
-      return [
-        {
-          key: `global:${file}`,
-          name,
-          description,
-          scope: scopeOf(spaces),
-          spaces,
-          file,
-          path,
-          ...(folder && { folder }),
-          ...(pinned && { pinned }),
-          edited: stat.mtimeMs,
-          created: stat.birthtimeMs > 0 ? stat.birthtimeMs : stat.mtimeMs,
-          id: stat.ino,
-        },
-      ]
-    } catch {
-      return []
+// Each listed note's parsed file as it was then, so going through every note's text doesn't look at the disk again.
+const parsedOf = new WeakMap<Note, ParsedNote>()
+
+// The note in a file, or nothing if it can't be read.
+function noteAt(dir: string, file: string): Note | undefined {
+  const path = join(dir, ...file.split('/'))
+  try {
+    const stat = statSync(path)
+    const parsed = parsedAt(path, file, stat)
+    const { name, description, pinned, spaces = 'all' } = parsed
+    const folder = folderOf(file)
+    const note: Note = {
+      key: `global:${file}`,
+      name,
+      description,
+      scope: scopeOf(spaces),
+      spaces,
+      file,
+      path,
+      ...(folder && { folder }),
+      ...(pinned && { pinned }),
+      edited: stat.mtimeMs,
+      created: stat.birthtimeMs > 0 ? stat.birthtimeMs : stat.mtimeMs,
+      size: stat.size,
+      id: stat.ino,
     }
-  })
+    parsedOf.set(note, parsed)
+    return note
+  } catch {
+    return undefined
+  }
 }
+
+// The folder as last read, kept until the work at hand is over (the next turn of the event loop): an action and the
+// drawing after it read thousands of files' details once, not once per question. What Notes itself writes meanwhile is
+// taken in by reread (one file) or rereadAll.
+let read: { dir: string; notes: Map<string, Note> } | undefined
+
+function folderAt(dir: string): Map<string, Note> {
+  if (read?.dir === dir) return read.notes
+  const notes = new Map<string, Note>()
+  for (const file of filesIn(dir)) {
+    const note = noteAt(dir, file)
+    if (note) notes.set(file, note)
+  }
+  if (!read) setImmediate(rereadAll).unref()
+  read = { dir, notes }
+  return notes
+}
+
+/** Call after writing, moving or removing note files, and before an action that changes some. */
+export function rereadAll() {
+  read = undefined
+}
+
+function reread(dir: string, file: string) {
+  if (read?.dir !== dir) return
+  const note = noteAt(dir, file)
+  if (note) read.notes.set(file, note)
+  else read.notes.delete(file)
+}
+
+/** Every note in a notes folder, each with the spaces it shows in. */
+export const notesIn = (dir: string): Note[] => [...folderAt(dir).values()]
+
+/** What tells whether anything in a notes folder changed: every file's name, size and time. */
+export const signatureOf = (dir: string) =>
+  notesIn(dir)
+    .map((note) => `${note.file}:${note.size}:${note.edited}`)
+    .sort()
+    .join('\n')
 
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
 // By name, numbers in order (Note 2 before Note 10).
@@ -332,6 +377,7 @@ export function migrateSpaceNotes(host: ExtensionHost): number {
   for (const { chatId, storage } of host.everyChatStorage()) {
     const from = join(storage.dir, NOTES_DIR)
     if (!existsSync(from)) continue
+    rereadAll()
     try {
       moved += moveIntoPool(from, globalDir(host), chatId)
       renameSync(from, freeDir(join(storage.dir, LEGACY_BACKUP)))
@@ -417,12 +463,15 @@ function moveIntoPool(from: string, pool: string, spaceId: string): number {
 export function setSpaces(note: Note, spaces: NoteSpaces) {
   const parsed = parseNote(readFileSync(note.path, 'utf8'), note.file)
   writeFileSync(note.path, noteText(parsed.name, parsed.description, parsed.body, true, { ...shapeOf(parsed), pinned: parsed.pinned, spaces }))
+  rereadAll()
 }
 
 /** A space that was deleted: every note shared with it no longer is. A note it was the only space of is left shared
  * with none, for Home and the Not shared folder. Returns how many notes changed. */
 export function unshareSpace(host: ExtensionHost, spaceId: string): number {
   let changed = 0
+  // It happens once, so it looks at the folder as it is now.
+  rereadAll()
   for (const note of notesIn(globalDir(host))) {
     if (note.spaces === 'all' || !note.spaces.includes(spaceId)) continue
     try {
@@ -444,6 +493,9 @@ export const sameFile = (a: string, b: string) => plainFile(a) === plainFile(b)
 export const spacesWithNotes = (host: ExtensionHost) => host.chats().filter((chat) => chat.parentId === undefined && hasSpaceNotes(chat))
 
 export const bodyOf = (note: Note) => parsedAt(note.path, note.file).body
+
+/** A listed note's text as it was when the list was read. */
+export const textOf = (note: Note) => parsedOf.get(note)?.body ?? safeBody(note)
 
 // A note's body, or nothing if it went meanwhile.
 export const safeBody = (note: Note) => {
@@ -522,13 +574,13 @@ export function saveNote(
     file = freeFile(host, pool, file)
   }
   const key = `global:${file}`
-  const read = target && readNote(target)
-  const before = read && shapeOf(read)
+  const was = target && readNote(target)
+  const before = was && shapeOf(was)
   const shape: NoteShape = {
     ...before,
     // Written over several lines: kept so while it says the same.
-    nameLines: read?.name === name ? before?.nameLines : undefined,
-    descriptionLines: read?.description === description ? before?.descriptionLines : undefined,
+    nameLines: was?.name === name ? before?.nameLines : undefined,
+    descriptionLines: was?.description === description ? before?.descriptionLines : undefined,
     spaces,
     pinned: input.pinned ?? target?.pinned ?? false,
     // The name line stays left out only while the file (or its heading) still names the note.
@@ -540,12 +592,13 @@ export function saveNote(
     // the old would remove the note.
     host.storage.write(replacing.file, text)
     renameSync(replacing.path, join(globalDir(host), ...file.split('/')))
+    rereadAll()
   } else {
     host.storage.write(file, text)
     if (replacing && replacing.key !== key) removeNote(host, replacing)
+    reread(globalDir(host), file)
   }
-  const after = notesIn(globalDir(host))
-  const saved = after.find((note) => note.key === key) ?? after.find((note) => sameFile(note.file, file))
+  const saved = noteAt(globalDir(host), file)
   if (!saved) throw new Error('The note was saved but can\'t be read back')
   return saved
 }
@@ -596,6 +649,7 @@ function readNote(note: Note): ParsedNote | undefined {
 
 export function removeNote(host: ExtensionHost, note: Note) {
   host.storage.remove(note.file)
+  reread(globalDir(host), note.file)
 }
 
 // A name no note in the scope has yet: Untitled, then Untitled 2, 3…
@@ -652,7 +706,7 @@ export function fuzzyMatches(text: string, query: string) {
 
 // The notes whose name, description or text holds every word of the query (letter case aside): names first (ones
 // starting with the query before the rest), then text. fuzzy: then notes whose name has the query's letters in order.
-export function searchNotes(notes: Note[], query: string, body: (note: Note) => string = bodyOf, fuzzy = false): Note[] {
+export function searchNotes(notes: Note[], query: string, body: (note: Note) => string = textOf, fuzzy = false): Note[] {
   const words = query.toLowerCase().split(/\s+/).filter(Boolean)
   if (!words.length) return notes
   const whole = words.join(' ')
@@ -756,14 +810,30 @@ export function frontMatterTags(extra: string[] | undefined): string[] {
   return found
 }
 
-type LinkIndex = { byName: Map<string, number[]>; byFile: Map<string, number[]>; byBase: Map<string, number[]> }
+// What going through every note asks of a note's text, worked out once per version of its file.
+const once = <T>(work: (parsed: ParsedNote) => T) => {
+  const done = new WeakMap<ParsedNote, T>()
+  return (parsed: ParsedNote): T => {
+    if (!done.has(parsed)) done.set(parsed, work(parsed))
+    return done.get(parsed)!
+  }
+}
+const linksOf = once((parsed) => linksIn(parsed.body))
+const allTagsOf = once((parsed) => [...new Set([...frontMatterTags(parsed.extra), ...tagsIn(parsed.body)])])
+// A note's links, from the text given, or its own.
+const linksFrom = (note: Note, body?: (note: Note) => string) => {
+  const parsed = body ? undefined : parsedOf.get(note)
+  return parsed ? linksOf(parsed) : linksIn((body ?? safeBody)(note))
+}
+
+type LinkIndex = { byName: Map<string, number[]>; byFile: Map<string, number[]>; byBase: Map<string, number[]>; found: Map<string, Note | undefined> }
 // The lookup tables resolveLink builds once per list of notes, so resolving every link in a list stays linear.
 const indexes = new WeakMap<Note[], LinkIndex>()
 
 function linkIndexOf(notes: Note[]): LinkIndex {
   let index = indexes.get(notes)
   if (index) return index
-  index = { byName: new Map(), byFile: new Map(), byBase: new Map() }
+  index = { byName: new Map(), byFile: new Map(), byBase: new Map(), found: new Map() }
   const add = (map: Map<string, number[]>, key: string, i: number) => {
     const list = map.get(key)
     if (list) list.push(i)
@@ -784,19 +854,21 @@ function linkIndexOf(notes: Note[]): LinkIndex {
 // is indexed on first use, so it mustn't change after.
 export function resolveLink(notes: Note[], target: string): Note | undefined {
   const wanted = target.trim().toLowerCase()
-  const { byName, byFile, byBase } = linkIndexOf(notes)
+  const { byName, byFile, byBase, found } = linkIndexOf(notes)
+  if (found.has(wanted)) return found.get(wanted)
   const hits = [...(byName.get(wanted) ?? []), ...(byFile.get(`${wanted}.md`) ?? []), ...(byFile.get(`${slugOf(target)}.md`) ?? []), ...(byBase.get(wanted) ?? [])]
-  if (!hits.length) return undefined
   hits.sort((a, b) => a - b)
-  return notes[hits.find((i) => notes[i]!.scope === 'space') ?? hits[0]!]
+  const note = hits.length ? notes[hits.find((i) => notes[i]!.scope === 'space') ?? hits[0]!] : undefined
+  found.set(wanted, note)
+  return note
 }
 
 // The notes that link to a note, by name.
-export function backlinksOf(notes: Note[], to: Note, body: (note: Note) => string = bodyOf): Note[] {
+export function backlinksOf(notes: Note[], to: Note, body?: (note: Note) => string): Note[] {
   return notes.filter((note) => {
     if (note.key === to.key) return false
     try {
-      return linksIn(body(note)).some((target) => resolveLink(notes, target)?.key === to.key)
+      return linksFrom(note, body).some((target) => resolveLink(notes, target)?.key === to.key)
     } catch {
       return false
     }
@@ -855,6 +927,7 @@ export function relinkEverywhere(host: ExtensionHost, from: Note, to: string, sa
       const next = relink(body, (target) => resolveLink(notes, target)?.key === from.key, to)
       if (next === body) continue
       writeFileSync(note.path, head + next)
+      rereadAll()
       changed.add(note.path)
     }
   }
@@ -865,15 +938,17 @@ export function relinkEverywhere(host: ExtensionHost, from: Note, to: string, sa
  * The notes that name a note in their text without a [[link]] to it (Obsidian's unlinked mentions): its whole name, as
  * words, outside code and links. Names under 3 letters are too common to count.
  */
-export function mentionsOf(notes: Note[], to: Note, body: (note: Note) => string = bodyOf): Note[] {
+export function mentionsOf(notes: Note[], to: Note, body?: (note: Note) => string): Note[] {
   if (to.name.trim().length < 3) return []
   const escaped = to.name.trim().replace(/[.*+?^$()|[\]\\{}]/g, '\\$&')
   const name = new RegExp(`(?<![\\p{L}\\p{N}])${escaped}(?![\\p{L}\\p{N}])`, 'iu')
   return notes.filter((note) => {
     if (note.key === to.key) return false
     try {
-      const text = body(note)
-      if (linksIn(text).some((target) => resolveLink(notes, target)?.key === to.key)) return false
+      const text = (body ?? textOf)(note)
+      // Most notes don't name it at all.
+      if (!name.test(text)) return false
+      if (linksFrom(note, body).some((target) => resolveLink(notes, target)?.key === to.key)) return false
       return name.test(withoutCode(text).replace(/\[\[[^\]\n]*\]\]/g, ' '))
     } catch {
       return false
@@ -917,8 +992,7 @@ export function passesFilters(note: Note, tags: string[], query: NoteQuery): boo
 /** A note's tags: its front matter's and its text's #tags, without repeats. */
 export function tagsOf(note: Note): string[] {
   try {
-    const parsed = parsedAt(note.path, note.file)
-    return [...new Set([...frontMatterTags(parsed.extra), ...tagsIn(parsed.body)])]
+    return allTagsOf(parsedOf.get(note) ?? parsedAt(note.path, note.file))
   } catch {
     return []
   }
@@ -1022,6 +1096,7 @@ export function importFolder(from: string, to: string): ImportResult {
     }
   }
   walk(source, 0)
+  rereadAll()
   return result
 }
 

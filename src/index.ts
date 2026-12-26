@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type { ChatDetail, Extension, ExtensionAction, ExtensionHost, ExtensionListItem, ExtensionValues, ExtensionView } from '@kothar/extension-api'
 import {
@@ -13,11 +13,9 @@ import {
   passesFilters,
   templatesIn,
   chainOf,
-  filesIn,
   find,
   freeFile,
   freeName,
-  frontMatterTags,
   globalDir,
   hasSpaceNotes,
   frontMatterOf,
@@ -39,9 +37,9 @@ import {
   notesFor,
   noteToDelete,
   oneLine,
-  parsedAt,
   relink,
   relinkEverywhere,
+  rereadAll,
   removeNote,
   resolveLink,
   safeBody,
@@ -49,13 +47,14 @@ import {
   saveNote,
   searchNotes,
   setSpaces,
+  signatureOf,
   snippetOf,
   SORTS,
   sortNotes,
   showsIn,
   spacesWithNotes,
-  tagsIn,
   tagsOf,
+  textOf,
   unshareSpace,
   wordCount,
   wordRanges,
@@ -120,23 +119,10 @@ const MAX_PICTURE_BASE64 = Math.ceil((10 * 1024 * 1024 * 4) / 3) + 4
 export function noteWatcher(onChange: (owner: string) => void, intervalMs = 2000) {
   const watched = new Map<string, { owner: string; seen: string }>()
   let timer: ReturnType<typeof setInterval> | undefined
-  const signature = (dir: string) => {
-    try {
-      return filesIn(dir)
-        .map((file) => {
-          const stat = statSync(join(dir, file))
-          return `${file}:${stat.size}:${stat.mtimeMs}`
-        })
-        .sort()
-        .join('\n')
-    } catch {
-      return ''
-    }
-  }
   const check = () => {
     const owners = new Set<string>()
     for (const [dir, entry] of watched) {
-      const now = signature(dir)
+      const now = signatureOf(dir)
       if (now === entry.seen) continue
       entry.seen = now
       owners.add(entry.owner)
@@ -151,14 +137,14 @@ export function noteWatcher(onChange: (owner: string) => void, intervalMs = 2000
   return {
     add(dir: string, owner: string) {
       if (watched.has(dir)) return
-      watched.set(dir, { owner, seen: signature(dir) })
+      watched.set(dir, { owner, seen: signatureOf(dir) })
       if (timer) return
       timer = setInterval(check, intervalMs)
       timer.unref?.()
     },
     // Takes in a change Kothar made itself, so it isn't reported back as one from outside.
     seen() {
-      for (const [dir, entry] of watched) entry.seen = signature(dir)
+      for (const [dir, entry] of watched) entry.seen = signatureOf(dir)
     },
     // Stops watching what belongs to the owner: a space that was deleted.
     forget(owner: string) {
@@ -296,6 +282,9 @@ const filteredBy = (notes: Note[], input: { tag?: unknown; folder?: unknown }, q
     return inFolder && passesFilters(note, tagsOf(note), { ...query, tags })
   })
 }
+
+// Names in order, for thousands of them: one collator, not one per comparison.
+const byLabel = new Intl.Collator().compare
 
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error))
 
@@ -436,23 +425,23 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
   // Each note's text, tags and where it shows, read once per draw, and the notes a search matches: its words in a
   // note's name, text, tags or spaces' names, then its #tag and in:space filters, best matches first.
   const lookup = (host: ExtensionHost, notes: Note[]) => {
-    const bodies = new Map(notes.map((note) => [note.key, safeBody(note)]))
-    const tagged = new Map(
-      notes.map((note) => {
-        let extra: string[] | undefined
-        try {
-          extra = parsedAt(note.path, note.file).extra
-        } catch {
-          // Gone meanwhile.
-        }
-        return [note.key, [...new Set([...frontMatterTags(extra), ...tagsIn(bodies.get(note.key)!)])]]
-      }),
-    )
-    const where = new Map(notes.map((note) => [note.key, whereKeys(host, note)]))
-    const names = new Map(notes.map((note) => [note.key, note.spaces === 'all' ? 'All spaces' : liveSpacesOf(host, note).map((space) => space.name).join('\n')]))
+    const bodies = new Map(notes.map((note) => [note.key, textOf(note)]))
+    const tagged = new Map(notes.map((note) => [note.key, tagsOf(note)]))
+    // Notes shared with the same spaces show in the same places: looked up once.
+    const places = new Map<string, { keys: string[]; names: string }>()
+    const placeOf = (note: Note) => {
+      const key = String(note.spaces)
+      let place = places.get(key)
+      if (!place) {
+        place = { keys: whereKeys(host, note), names: note.spaces === 'all' ? 'All spaces' : liveSpacesOf(host, note).map((space) => space.name).join('\n') }
+        places.set(key, place)
+      }
+      return place
+    }
+    const where = new Map(notes.map((note) => [note.key, placeOf(note).keys]))
     const matching = (query: string) => {
       const parsed = parseQuery(query)
-      const searchable = (note: Note) => [bodies.get(note.key)!, ...tagged.get(note.key)!.map((tag) => `#${tag}`), names.get(note.key)!].join('\n')
+      const searchable = (note: Note) => [bodies.get(note.key)!, ...tagged.get(note.key)!.map((tag) => `#${tag}`), placeOf(note).names].join('\n')
       const matched = searchNotes(notes, parsed.text, searchable, true).filter(
         (note) => passesFilters(note, tagged.get(note.key)!, parsed) && inSpaces(where.get(note.key)!, parsed.spaces),
       )
@@ -837,8 +826,8 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
         : []),
     ]
     const reach = reachOf(host, chat, note)
-    const backlinks = backlinksOf(reach, note, safeBody)
-    const mentions = mentionsOf(reach, note, safeBody)
+    const backlinks = backlinksOf(reach, note)
+    const mentions = mentionsOf(reach, note)
     const headings = headingsIn(body)
     const outline: ExtensionView[] =
       headings.length >= OUTLINE_MIN_HEADINGS
@@ -879,7 +868,7 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
           label: note.name,
           placeholder: 'Start typing. The first line names the note. [[Another note]] links, #tag tags',
           autofocus: !state.describing && !state.quiet,
-          completions: [...new Set(reach.filter((n) => n.key !== note.key).map((n) => n.name))].sort((a, b) => a.localeCompare(b)),
+          completions: [...new Set(reach.filter((n) => n.key !== note.key).map((n) => n.name))].sort(byLabel),
           keep: on('keep'),
           // Pictures sit beside the note, in attachments/; pasted ones are saved there.
           files: dirname(note.path),
@@ -912,7 +901,7 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
                     type: 'list' as const,
                     label: 'Mentioned in',
                     items: mentions.map((n) => ({
-                      ...row(host, n, undefined, 'title', snippetOf(safeBody(n), note.name), note.name),
+                      ...row(host, n, undefined, 'title', snippetOf(textOf(n), note.name), note.name),
                       button: { label: 'Link', action: { name: on('link-mention'), value: n.key }, hint: `Make its first mention a [[link]] to “${note.name}”` },
                     })),
                   },
@@ -1081,6 +1070,7 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
         },
         offered: () => true,
         run(input, { caller, host }) {
+          rereadAll()
           const before = notesFor(host, caller.id)
           const saved = saveNote(host, caller.id, input)
           host.refresh()
@@ -1112,6 +1102,7 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
         run(input, { caller, host }) {
           if (input.old === undefined && input.append === undefined) throw new Error('Give old and new, or append')
           if (input.old !== undefined && input.new === undefined) throw new Error('Give new: the text that replaces old')
+          rereadAll()
           const note = noteToDelete(notesFor(host, caller.id), input.name, input.scope)
           const body = editedBody(bodyOf(note), input)
           const saved = saveNote(host, caller.id, { name: note.name, description: note.description, body, scope: note.scope }, note, 'replace', true)
@@ -1134,6 +1125,7 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
         },
         offered: () => true,
         run({ name, scope }, { caller, host }) {
+          rereadAll()
           const note = noteToDelete(notesFor(host, caller.id), name, scope)
           removeNote(host, note)
           host.refresh()
@@ -1204,6 +1196,7 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
           const from = at < 0 ? undefined : sentAction.name.slice(at + 1)
           const doc = from === undefined ? undefined : docs.get(from)
           // The list holds every note; a new one goes to the chat's own space (for all spaces in Home).
+          rereadAll()
           const as = chat.id
           const own = ownOf(host, chat)
           const spaceNotes = !!own
@@ -1386,6 +1379,7 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
               const linked = linkMention(body, open.name)
               if (linked === body) return
               writeFileSync(other.path, head + linked)
+              rereadAll()
               state.notice = { text: `Linked “${other.name}” to “${open.name}”`, tone: 'muted' }
               break
             }
@@ -1510,7 +1504,7 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
             }
             case 'delete': {
               const note = noteOf(action.value)
-              const linkedFrom = backlinksOf(reachOf(host, chat, note), note, safeBody).map((n) => n.name)
+              const linkedFrom = backlinksOf(reachOf(host, chat, note), note).map((n) => n.name)
               state.deleted = { name: note.name, scope: note.scope, file: note.file, text: readFileSync(note.path, 'utf8'), linkedFrom }
               removeNote(host, note)
               if (state.open === action.value) {
@@ -1528,6 +1522,7 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
               // spaces it showed in.
               const file = host.storage.read(gone.file) === undefined ? gone.file : freeFile(host, notes, gone.file)
               host.storage.write(file, gone.text)
+              rereadAll()
               const back = allNotes(host).find((n) => n.file === file)
               if (back) openNote(state, back)
               break
