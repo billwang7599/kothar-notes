@@ -85,6 +85,8 @@ const PREFS = '.prefs.json'
 const NOTE_SORTS = [byNameSort('title', 'Name'), byDate('created', 'Created'), byDate('edited', 'Last changed')]
 // A new note's name while it has none of its own; its first line names it as the user types.
 const UNTITLED = 'Untitled'
+// How much of a note's name goes into the name of a copy of it, so the rest fits MAX_NAME.
+const MAX_KEPT_NAME = 50
 const MAX_TITLE = 60
 // The open note renamed in place from its heading: the new name.
 const RENAME_OPEN = 'rename-open'
@@ -927,7 +929,7 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
     const copy = saveNote(
       host,
       chatId,
-      { name: freeName(notes, note.scope, `${note.name} (changed outside)`.slice(0, MAX_NAME)), description: note.description, body, scope: note.scope, spaces: note.spaces },
+      { name: freeName(notes, note.scope, `${note.name.slice(0, MAX_KEPT_NAME)} (changed outside)`), description: note.description.slice(0, MAX_DESCRIPTION), body, scope: note.scope, spaces: note.spaces },
       undefined,
       'refuse',
       true,
@@ -947,8 +949,8 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
     }
     const own = chainOf(host, chatId)[0]
     const spaces: NoteSpaces = gone?.spaces ?? (hasSpaceNotes(own) ? [own!.id] : 'all')
-    const name = freeName(notes, spaces === 'all' ? 'global' : 'space', gone?.name ?? (titleFrom(text) || UNTITLED))
-    const saved = saveNote(host, chatId, { name, description: gone?.description, body: text, spaces }, undefined, 'refuse', true)
+    const name = freeName(notes, spaces === 'all' ? 'global' : 'space', gone?.name.slice(0, MAX_KEPT_NAME) ?? (titleFrom(text) || UNTITLED))
+    const saved = saveNote(host, chatId, { name, description: gone?.description.slice(0, MAX_DESCRIPTION), body: text, spaces }, undefined, 'refuse', true)
     if (doc) {
       doc.note = saved
       sent(doc, text)

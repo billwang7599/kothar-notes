@@ -69,6 +69,9 @@ export type ParsedNote = {
   pinned?: boolean
   // Left out: every space (no spaces line, or `spaces: all`).
   spaces?: string[]
+  // A name or description written over several lines, as it was: saved back like that until it's changed.
+  nameLines?: string[]
+  descriptionLines?: string[]
   // What the file had, so saving it changes no more than it must: no front matter at all, no name or description
   // line, no blank line after the front matter.
   frontMatter?: false
@@ -91,26 +94,35 @@ export function nameFromFile(file: string, body: string): string {
 export function parseNote(text: string, file: string): ParsedNote {
   const match = /^---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(text)
   if (!match) return { name: nameFromFile(file, text), description: '', body: text, frontMatter: false }
-  const fields: Record<string, string> = {}
+  // Each key with its line and the lines under it: one that starts with a space or "- " (a YAML list or block), or is
+  // blank or no key at all, continues the key above it. A # comment stands alone.
+  const entries: { key: string; value: string; lines: string[] }[] = []
   const extra: string[] = []
-  // The spaces line's "- id" items, when it's written as a YAML block list.
-  const listed: string[] = []
-  // A line that starts with a space or "- " continues the key above it (a YAML list or block); it goes where its key
-  // went.
-  let keep = true
-  let key = ''
   for (const line of match[1]!.split(/\r?\n/)) {
     const colon = line.indexOf(':')
-    if (/^\s|^-\s/.test(line) || colon <= 0) {
-      if (keep) extra.push(line)
-      else if (key === 'spaces' && /^\s*-\s+\S/.test(line)) listed.push(line.replace(/^\s*-\s+/, ''))
-      continue
-    }
-    key = line.slice(0, colon).trim().toLowerCase()
-    keep = !['name', 'description', 'pinned', 'spaces'].includes(key)
-    if (keep) extra.push(line)
-    else fields[key] = line.slice(colon + 1).trim()
+    if (line.startsWith('#')) entries.push({ key: '#', value: '', lines: [line] })
+    else if (!/^\s|^-\s/.test(line) && colon > 0) entries.push({ key: line.slice(0, colon).trim().toLowerCase(), value: line.slice(colon + 1).trim(), lines: [line] })
+    else if (entries.length) entries.at(-1)!.lines.push(line)
+    else extra.push(line)
   }
+  const fields: { name?: string; description?: string; spaces?: string } = {}
+  const kept: Pick<ParsedNote, 'nameLines' | 'descriptionLines'> = {}
+  // The spaces line's "- id" items, when it's written as a YAML block list.
+  let listed: string[] = []
+  let pinned = false
+  for (const { key, value, lines } of entries) {
+    if (key === 'name' || key === 'description') {
+      // Read twice, the last one counts, as in YAML.
+      fields[key] = lines.length > 1 ? blockText(value, lines.slice(1)) : value
+      kept[`${key}Lines`] = lines.length > 1 ? lines : undefined
+    } else if (key === 'spaces') {
+      fields.spaces = value
+      listed = lines.slice(1).flatMap((line) => (/^\s*-\s+\S/.test(line) ? [line.replace(/^\s*-\s+/, '')] : []))
+    } else if (key === 'pinned' && lines.length === 1 && ['true', 'false', ''].includes(value)) pinned = value === 'true'
+    else extra.push(...lines)
+  }
+  if (!kept.nameLines) delete kept.nameLines
+  if (!kept.descriptionLines) delete kept.descriptionLines
   const spaces = fields.spaces === undefined ? undefined : spacesOf(fields.spaces, listed)
   const rest = text.slice(match[0].length)
   const gap = /^\r?\n/.exec(rest)
@@ -120,13 +132,17 @@ export function parseNote(text: string, file: string): ParsedNote {
     description: fields.description ?? '',
     body,
     ...(extra.length && { extra }),
-    ...(fields.pinned === 'true' && { pinned: true }),
+    ...(pinned && { pinned }),
+    ...kept,
     ...(spaces && { spaces }),
     ...(fields.name === undefined && { noName: true }),
     ...(fields.description === undefined && { noDescription: true }),
     ...(!gap && rest && { tight: true }),
   }
 }
+
+// A value written over several lines, as one: YAML's block text (after | or >) or a plain one carried on below its key.
+const blockText = (first: string, below: string[]) => oneLine([first.replace(/^[|>][+\-\d]*(?=\s|$)/, ''), ...below.filter((line) => /^\s/.test(line))].join(' '))
 
 /** A file's front matter as it is, with its marks, or nothing. */
 export const frontMatterOf = (text: string) => /^---\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/.exec(text)?.[0] ?? ''
@@ -141,6 +157,9 @@ function spacesOf(value: string, listed: string[]): string[] | undefined {
 
 export type NoteShape = {
   extra?: string[]
+  // The name's or the description's own lines, in place of one made from it.
+  nameLines?: string[]
+  descriptionLines?: string[]
   pinned?: boolean
   // Which spaces it shows in: every one (the default) writes no line.
   spaces?: NoteSpaces
@@ -157,8 +176,8 @@ export type NoteShape = {
 export function noteText(name: string, description: string, body: string, exact = false, shape: NoteShape = {}) {
   const text = exact ? body : body.replace(/^\n+/, '').replace(/\s*$/, '\n')
   const lines = [
-    ...(shape.noName ? [] : [`name: ${oneLine(name)}`]),
-    ...(shape.noDescription && !oneLine(description) ? [] : [`description: ${oneLine(description)}`]),
+    ...(shape.nameLines ?? (shape.noName ? [] : [`name: ${oneLine(name)}`])),
+    ...(shape.descriptionLines ?? (shape.noDescription && !oneLine(description) ? [] : [`description: ${oneLine(description)}`])),
     ...(shape.pinned ? ['pinned: true'] : []),
     ...(shape.spaces && shape.spaces !== 'all' ? [`spaces: [${shape.spaces.join(', ')}]`] : []),
     ...(shape.extra ?? []),
@@ -166,6 +185,10 @@ export function noteText(name: string, description: string, body: string, exact 
   if (!lines.length) return text
   return `---\n${lines.join('\n')}\n---\n${shape.tight ? '' : '\n'}${text}`
 }
+
+// How a note's file is laid out, to keep when it's saved again.
+const shapeOf = ({ frontMatter, extra, nameLines, descriptionLines, noName, noDescription, tight }: ParsedNote): NoteShape =>
+  frontMatter === false ? { noName: true, noDescription: true } : { extra, nameLines, descriptionLines, noName, noDescription, tight }
 
 // A chat and every chat above it, top first. A note's space is the top: workers share their space's notes.
 export function chainOf(host: ExtensionHost, chatId: string): ChatDetail[] {
@@ -372,7 +395,7 @@ function moveIntoPool(from: string, pool: string, spaceId: string): number {
       body = body.split(`(${picture})`).join(`(${next})`).split(`(<${picture}>)`).join(`(<${next}>)`).split(`(${encodeURI(picture)})`).join(`(${encodeURI(next)})`)
     }
     const text = (at: string) => {
-      const kept = parsed.frontMatter === false ? { noName: true, noDescription: true } : { extra: parsed.extra, noName: parsed.noName, noDescription: parsed.noDescription, tight: parsed.tight }
+      const kept = shapeOf(parsed)
       // A note named by its file keeps its name when the file takes another one.
       const sameFile = relative(pool, at).split(sep).join('/') === file
       const shape: NoteShape = { ...kept, pinned: parsed.pinned, spaces: [spaceId], noName: kept.noName && sameFile }
@@ -387,8 +410,7 @@ function moveIntoPool(from: string, pool: string, spaceId: string): number {
 /** Rewrites a note's spaces line, leaving the rest of the file as it was. */
 export function setSpaces(note: Note, spaces: NoteSpaces) {
   const parsed = parseNote(readFileSync(note.path, 'utf8'), note.file)
-  const kept = parsed.frontMatter === false ? { noName: true, noDescription: true } : { extra: parsed.extra, noName: parsed.noName, noDescription: parsed.noDescription, tight: parsed.tight }
-  writeFileSync(note.path, noteText(parsed.name, parsed.description, parsed.body, true, { ...kept, pinned: parsed.pinned, spaces }))
+  writeFileSync(note.path, noteText(parsed.name, parsed.description, parsed.body, true, { ...shapeOf(parsed), pinned: parsed.pinned, spaces }))
 }
 
 /** A space that was deleted: every note shared with it no longer is. A note it was the only space of is left shared
@@ -454,11 +476,12 @@ export function saveNote(
 ): Note {
   const name = oneLine(input.name)
   if (!name) throw new Error('A note needs a name')
-  if (name.length > MAX_NAME) throw new Error(`A note's name is at most ${MAX_NAME} characters`)
+  // A note from elsewhere may have a longer name or description, or a name of signs alone: it can still be saved as it is.
+  if (name.length > MAX_NAME && name !== replacing?.name) throw new Error(`A note's name is at most ${MAX_NAME} characters`)
   const description = oneLine(input.description)
-  if (description.length > MAX_DESCRIPTION) throw new Error(`A note's description is one line of at most ${MAX_DESCRIPTION} characters`)
+  if (description.length > MAX_DESCRIPTION && description !== oneLine(replacing?.description)) throw new Error(`A note's description is one line of at most ${MAX_DESCRIPTION} characters`)
   const slug = slugOf(name)
-  if (!slug) throw new Error('A note\'s name needs a letter or digit')
+  if (!slug && name !== replacing?.name) throw new Error('A note\'s name needs a letter or digit')
   const space = chainOf(host, chatId)[0]
   if (!space) throw new Error(`Unknown chat "${chatId}"`)
   const asked: NoteScope = input.scope === 'global' || input.scope === 'all' ? 'global' : input.scope === 'space' ? 'space' : hasSpaceNotes(space) ? 'space' : 'global'
@@ -491,9 +514,13 @@ export function saveNote(
     file = freeFile(host, pool, file)
   }
   const key = `global:${file}`
-  const before = target ? readShape(target) : undefined
+  const read = target && readNote(target)
+  const before = read && shapeOf(read)
   const shape: NoteShape = {
     ...before,
+    // Written over several lines: kept so while it says the same.
+    nameLines: read?.name === name ? before?.nameLines : undefined,
+    descriptionLines: read?.description === description ? before?.descriptionLines : undefined,
     spaces,
     pinned: input.pinned ?? target?.pinned ?? false,
     // The name line stays left out only while the file (or its heading) still names the note.
@@ -537,14 +564,12 @@ function folderName(folder: string | undefined): string {
 // A folder as the notes already in it have it: "daily" is the Daily that's there.
 const asSpelled = (pool: Note[], folder: string) => pool.find((note) => note.folder && sameFile(note.folder, folder))?.folder ?? folder
 
-// How a note's file is laid out, to keep when it's saved again.
-function readShape(note: Note): NoteShape {
+// A note's file as it is now, or nothing if it went.
+function readNote(note: Note): ParsedNote | undefined {
   try {
-    const parsed = parseNote(readFileSync(note.path, 'utf8'), note.file)
-    if (parsed.frontMatter === false) return { noName: true, noDescription: true }
-    return { extra: parsed.extra, noName: parsed.noName, noDescription: parsed.noDescription, tight: parsed.tight }
+    return parseNote(readFileSync(note.path, 'utf8'), note.file)
   } catch {
-    return {}
+    return undefined
   }
 }
 
