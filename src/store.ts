@@ -407,6 +407,11 @@ export function unshareSpace(host: ExtensionHost, spaceId: string): number {
   return changed
 }
 
+// Whether two file names are one file on a Mac's disk, which tells apart neither capitals nor how an accent is written.
+// Kothar keeps such names apart everywhere, so a notes folder means the same on every computer.
+const plainFile = (file: string) => file.normalize('NFC').toLowerCase()
+export const sameFile = (a: string, b: string) => plainFile(a) === plainFile(b)
+
 // Every space that keeps notes, for a change to global notes that reaches them all.
 export const spacesWithNotes = (host: ExtensionHost) => host.chats().filter((chat) => chat.parentId === undefined && hasSpaceNotes(chat))
 
@@ -437,7 +442,7 @@ export function find(notes: Note[], name: unknown) {
 // refused when that note has another name (names that differ only in punctuation, such as "C++ tests" and "C tests",
 // share a file), and when it has the same name unless sameName is 'replace' (write_note's rule; the popup asks for a
 // new name instead). Any other note in that file (one this chat doesn't reach, or one for all spaces beside a space
-// note) leaves the new one a free file: plan-2.md. exact: keep the body byte for byte (the editor). The replaced file's
+// note) leaves the new one a free file: plan-2.md. Files that differ only in capitals count as one (sameFile). exact: keep the body byte for byte (the editor). The replaced file's
 // front matter that Kothar doesn't use is kept; pinned changes the pin.
 export function saveNote(
   host: ExtensionHost,
@@ -467,9 +472,10 @@ export function saveNote(
   const target = replacing ?? (sameName === 'replace' ? notes.find((n) => n.scope === scope && n.name.toLowerCase() === name.toLowerCase()) : undefined)
   const spaces: NoteSpaces = input.spaces ?? target?.spaces ?? (scope === 'global' ? 'all' : [space.id])
   const keepsFile = !!target && target.name === name
-  const folder = target ? (target.folder ?? '') : folderName(input.folder)
+  const folder = target ? (target.folder ?? '') : asSpelled(pool, folderName(input.folder))
   let file = keepsFile ? target!.file : `${folder ? `${folder}/` : ''}${slug}.md`
-  const existing = pool.find((note) => note.key === `global:${file}`)
+  // The note already in that file: the one written just so, else one the disk may not tell from it.
+  const existing = pool.find((note) => note.file === file) ?? pool.find((note) => note.key !== target?.key && sameFile(note.file, file))
   if (existing && existing.key !== target?.key) {
     const reached = notes.some((note) => note.key === existing.key) && existing.scope === scope
     if (reached) {
@@ -477,8 +483,12 @@ export function saveNote(
       if (existing.name.toLowerCase() !== name.toLowerCase()) {
         throw new Error(`"${name}" would share the file ${file} with the note "${existing.name}" ${where}: pick another name`)
       }
-      if (sameName === 'refuse') throw new Error(`A note named "${existing.name}" already exists ${where}: pick another name`)
-    } else file = freeFile(pool, file)
+      throw new Error(`A note named "${existing.name}" already exists ${where}: pick another name`)
+    }
+    file = freeFile(host, pool, file)
+  } else if (!existing && !(target && sameFile(target.file, file)) && onDisk(host, file)) {
+    // A file the list leaves out (it holds thousands, or lies deep) is somebody's too.
+    file = freeFile(host, pool, file)
   }
   const key = `global:${file}`
   const before = target ? readShape(target) : undefined
@@ -490,18 +500,31 @@ export function saveNote(
     noName: !!before?.noName && (baseOf(file) === name || (keepsFile && target!.name === name)),
   }
   const text = noteText(name, description, String(input.body ?? ''), exact, shape)
-  host.storage.write(file, text)
-  if (replacing && replacing.key !== key) removeNote(host, replacing)
-  const saved = notesIn(globalDir(host)).find((note) => note.key === key)
+  if (replacing && replacing.file !== file && sameFile(replacing.file, file)) {
+    // Only its capitals change. To the disk that may be the same file, so it's renamed: writing the new one and removing
+    // the old would remove the note.
+    host.storage.write(replacing.file, text)
+    renameSync(replacing.path, join(globalDir(host), ...file.split('/')))
+  } else {
+    host.storage.write(file, text)
+    if (replacing && replacing.key !== key) removeNote(host, replacing)
+  }
+  const after = notesIn(globalDir(host))
+  const saved = after.find((note) => note.key === key) ?? after.find((note) => sameFile(note.file, file))
   if (!saved) throw new Error('The note was saved but can\'t be read back')
   return saved
 }
 
-// plan.md → plan-2.md, plan-3.md…: the first file no note has.
-function freeFile(pool: Note[], file: string) {
-  const taken = new Set(pool.map((note) => note.file.toLowerCase()))
+const onDisk = (host: ExtensionHost, file: string) => existsSync(join(globalDir(host), ...file.split('/')))
+
+// plan.md → plan-2.md, plan-3.md…: the first file nothing has.
+export function freeFile(host: ExtensionHost, pool: Note[], file: string) {
+  const taken = new Set(pool.map((note) => plainFile(note.file)))
   const stem = file.replace(/\.md$/i, '')
-  for (let i = 2; ; i++) if (!taken.has(`${stem}-${i}.md`.toLowerCase())) return `${stem}-${i}.md`
+  for (let i = 2; ; i++) {
+    const free = `${stem}-${i}.md`
+    if (!taken.has(plainFile(free)) && !onDisk(host, free)) return free
+  }
 }
 
 // A sub-folder a new note may be made in: plain names joined by /, nothing hidden or climbing out.
@@ -510,6 +533,9 @@ function folderName(folder: string | undefined): string {
   if (parts.some((part) => part.startsWith('.') || /[\\:]/.test(part))) throw new Error(`"${folder}" isn't a folder a note can be made in`)
   return parts.join('/')
 }
+
+// A folder as the notes already in it have it: "daily" is the Daily that's there.
+const asSpelled = (pool: Note[], folder: string) => pool.find((note) => note.folder && sameFile(note.folder, folder))?.folder ?? folder
 
 // How a note's file is laid out, to keep when it's saved again.
 function readShape(note: Note): NoteShape {
@@ -863,7 +889,7 @@ export const dayName = (at: number) => {
 }
 
 /** The notes kept in a Templates/ folder, by name. */
-export const templatesIn = (notes: Note[]) => notes.filter((note) => note.folder === TEMPLATES_DIR || note.folder?.startsWith(`${TEMPLATES_DIR}/`)).sort(byName)
+export const templatesIn = (notes: Note[]) => notes.filter((note) => sameFile(note.folder?.split('/')[0] ?? '', TEMPLATES_DIR)).sort(byName)
 
 /** A template's text for a new note: {{title}}, {{date}} and {{time}} filled in, as Obsidian's templates do. */
 export function fillTemplate(text: string, title: string, at: number): string {

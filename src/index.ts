@@ -15,6 +15,7 @@ import {
   chainOf,
   filesIn,
   find,
+  freeFile,
   freeName,
   frontMatterTags,
   globalDir,
@@ -44,10 +45,10 @@ import {
   removeNote,
   resolveLink,
   safeBody,
+  sameFile,
   saveNote,
   searchNotes,
   setSpaces,
-  slugOf,
   snippetOf,
   SORTS,
   sortNotes,
@@ -1265,7 +1266,7 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
             case 'today': {
               const scope: NoteScope = spaceNotes ? 'space' : 'global'
               const day = dayName(now())
-              const found = notesFor(host, chat.id).find((n) => n.scope === scope && n.folder === DAILY_DIR && n.name === day)
+              const found = notesFor(host, chat.id).find((n) => n.scope === scope && sameFile(n.folder ?? '', DAILY_DIR) && n.name === day)
               if (found) {
                 openNote(state, found)
                 return
@@ -1518,13 +1519,9 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
               const gone = state.deleted
               if (!gone) return
               delete state.deleted
-              // Another note took its file meanwhile: it comes back under a free name. Its front matter brings back the
+              // Another note took its file meanwhile: it comes back in a free one beside it. Its front matter brings back the
               // spaces it showed in.
-              let file = gone.file
-              if (host.storage.read(file) !== undefined) {
-                const free = freeName(allNotes(host), gone.scope, gone.name)
-                file = `${slugOf(free)}.md`
-              }
+              const file = host.storage.read(gone.file) === undefined ? gone.file : freeFile(host, notes, gone.file)
               host.storage.write(file, gone.text)
               const back = allNotes(host).find((n) => n.file === file)
               if (back) openNote(state, back)
