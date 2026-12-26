@@ -32,6 +32,8 @@ export type Note = {
   // When the file was last changed and made (epoch ms; made falls back to changed where the disk doesn't keep it).
   edited?: number
   created?: number
+  // The file's own number on the disk, which stays when it's moved or renamed.
+  id?: number
 }
 
 export const NOTES_DIR = 'notes'
@@ -125,6 +127,9 @@ export function parseNote(text: string, file: string): ParsedNote {
     ...(!gap && rest && { tight: true }),
   }
 }
+
+/** A file's front matter as it is, with its marks, or nothing. */
+export const frontMatterOf = (text: string) => /^---\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/.exec(text)?.[0] ?? ''
 
 // A spaces line's value: all, or a list of space ids ([a, b], a bare id, or a block list below it). Empty: none.
 function spacesOf(value: string, listed: string[]): string[] | undefined {
@@ -245,6 +250,7 @@ export function notesIn(dir: string): Note[] {
           ...(pinned && { pinned }),
           edited: stat.mtimeMs,
           created: stat.birthtimeMs > 0 ? stat.birthtimeMs : stat.mtimeMs,
+          id: stat.ino,
         },
       ]
     } catch {
@@ -772,7 +778,7 @@ export function relinkEverywhere(host: ExtensionHost, from: Note, to: string, sa
       } catch {
         continue
       }
-      const head = /^---\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/.exec(text)?.[0] ?? ''
+      const head = frontMatterOf(text)
       const body = text.slice(head.length)
       const next = relink(body, (target) => resolveLink(notes, target)?.key === from.key, to)
       if (next === body) continue

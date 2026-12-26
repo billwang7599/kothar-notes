@@ -37,6 +37,7 @@ import {
   type Note,
 } from './index.ts'
 import { until as waitUntil } from '@kothar/core/test-wait'
+import { asSent } from './test-popup.ts'
 
 const cleanups: (() => void | Promise<void>)[] = []
 afterEach(async () => {
@@ -131,7 +132,7 @@ async function start() {
     const where = { chatId, extension: 'notes', panel: 'notes' }
     handle(
       action
-        ? ({ type: 'extension.panel.action', ...where, action } as ClientMessage)
+        ? ({ type: 'extension.panel.action', ...where, action: asSent(views(chatId).map((m) => (m.type === 'extension.panel' ? m.view : undefined)), action) } as ClientMessage)
         : { type: 'extension.panel.get', ...where },
     )
     await until(() => views(chatId).length > seen)
@@ -299,7 +300,7 @@ it('makes, writes, renames and deletes notes from the popup', async () => {
   // Home has no space: it sees every note, and says where each one shows.
   const home = JSON.stringify(await panel('main'))
   expect(home).not.toContain('This space')
-  expect(home).toContain('"text":"Releases","rename":"rename-open","hint":"Shipping')
+  expect(home).toMatch(/"text":"Releases","rename":"rename-open@[^"]+","hint":"Shipping/)
   expect(home).toContain('"label":"App","variant":"ghost","action":{"name":"sharing"')
 })
 
@@ -345,7 +346,7 @@ it('never lets one note overwrite another whose name makes the same file', async
   await panel(app, { name: 'write', value: 'ctest' })
   expect(readFileSync(join(dir, 'ctest.md'), 'utf8')).toContain('name: ctest')
   const refused = JSON.stringify(await panel(app, { name: 'rename-open', value: 'C++ tests' }))
-  expect(refused).toContain('"rename":"rename-open"')
+  expect(refused).toContain('"rename":"rename-open@')
   expect(refused).toContain('share the file c-tests.md with the note \\"C tests\\"')
   expect(readFileSync(join(dir, 'c-tests.md'), 'utf8')).toContain('make test')
   // Renaming to an existing note's exact name is refused too, rather than replacing it; both notes stay.
@@ -551,7 +552,7 @@ it('follows a [[link]] from the editor, making the note if there is none, and li
   expect(made).toContain(`"key":"global:deploys.md"`)
   expect(made).toMatch(/"label":"Linked from".*"label":"Index"/)
   // The editor sends links and tags back as actions.
-  expect(made).toContain('"links":"link"')
+  expect(made).toContain('"links":"link@')
   expect(made).toContain('"tags":"tag"')
   // Home makes a missing note for all spaces.
   await panel('main', { name: 'link', value: 'Inbox' })
@@ -877,7 +878,7 @@ it("opens with the search box focused, or the editor for a note opened to type i
   }
   // The note last edited is open, but quietly: the keyboard goes to search.
   expect(find(first, 'search').autofocus).toBe(true)
-  expect(findDeep(first, 'editor')).toMatchObject({ autofocus: false, keep: 'keep', paste: 'picture', files: expect.stringMatching(/notes$/) })
+  expect(findDeep(first, 'editor')).toMatchObject({ autofocus: false, keep: expect.stringMatching(/^keep@/), paste: expect.stringMatching(/^picture@/), files: expect.stringMatching(/notes$/) })
   const opened = await panel(app, { name: 'open', value: `global:plan.md` })
   expect(find(opened, 'search').autofocus).toBe(false)
   expect(findDeep(opened, 'editor').autofocus).toBe(true)
@@ -943,7 +944,7 @@ it('shows an outline for a note with headings, which jumps the editor, and links
   // A short note has none.
   expect(JSON.stringify(await panel(app, { name: 'open', value: `global:plan.md` }))).not.toContain('"title":"Outline"')
   const back = JSON.stringify(await panel(app, { name: 'open', value: `global:deploys.md` }))
-  expect(back).toContain('"button":{"label":"Link","action":{"name":"link-mention","value":"global:plan.md"}')
+  expect(back).toMatch(/"button":\{"label":"Link","action":\{"name":"link-mention@[^"]+","value":"global:plan.md"\}/)
   const linked = JSON.stringify(await panel(app, { name: 'link-mention', value: `global:plan.md` }))
   expect(readFileSync(join(garage, 'extensions', 'notes', 'plan.md'), 'utf8')).toContain('Check [[Deploys|deploys]] first')
   // It's a backlink now, no longer a mention.
