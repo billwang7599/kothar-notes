@@ -1064,8 +1064,9 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
           'Saves one of the user’s notes, only when the user asks. Replaces a note of the same name; a name that would ' +
           'share another note’s file is refused. A new note: scope "space" (the default) shares it with this space alone; ' +
           '"global" (or "all") with every space. Home has no space: its new notes are for every space. A note that\'s ' +
-          'there keeps the spaces it\'s shared with (the user changes those in the Notes popup). description is one ' +
-          'optional line about it. To add to a note or change ' +
+          'there keeps the spaces it\'s shared with (the user changes those in the Notes popup); to ' +
+          'replace one that every space has, give scope "global". description is one ' +
+          'optional line about it; left out, a note that\'s there keeps its own. To add to a note or change ' +
           'part of it, use edit_note instead.',
         inputSchema: {
           type: 'object',
@@ -1085,7 +1086,8 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
           host.refresh()
           const replaced = !!before.find((note) => note.key === saved.key)
           changedNote(host, caller.id, saved, replaced ? 'edited' : 'new')
-          return { saved: listedNote(saved), replaced }
+          const other = replaced ? undefined : before.find((note) => note.name.toLowerCase() === saved.name.toLowerCase())
+          return { saved: listedNote(saved), replaced, ...(other && { alsoNamed: `Another note has this name too, and wasn’t changed: ${other.path}` }) }
         },
       },
       {

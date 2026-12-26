@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
 import { editedBody } from './store.ts'
@@ -49,4 +49,51 @@ it('write_note makes a new note in the folder asked for, and leaves an existing 
   expect((await tool('write_note', { name: 'Plan', body: 'New plan', folder: 'Elsewhere' })).isError).toBe(false)
   expect(readFileSync(join(notesDir, 'plan.md'), 'utf8')).toContain('New plan')
   expect((await tool('write_note', { name: 'X', body: 'x', folder: '../out' })).isError).toBe(true)
+})
+
+it('write_note keeps the description it isn’t given, and takes one that is', async () => {
+  const { space, tool, notesDir } = await startNotes()
+  space('style.md', '---\nname: Style\ndescription: >\n  How we\n  write\nowner: priya\n---\n\nOld\n')
+  const text = () => readFileSync(join(notesDir, 'style.md'), 'utf8')
+  await tool('write_note', { name: 'Style', body: 'New' })
+  expect(text()).toContain('description: >\n  How we\n  write\n')
+  expect(text()).toContain('New')
+  await tool('write_note', { name: 'Style', body: 'Newer', description: 'Tone and words' })
+  expect(text()).toContain('description: Tone and words\n')
+  await tool('write_note', { name: 'Style', body: 'Newest', description: '' })
+  expect(text()).toContain('description: \n')
+})
+
+it('write_note asks before it replaces a note every space has, or makes a second one of its name', async () => {
+  const { global, tool, notesDir } = await startNotes()
+  const read = (file: string) => readFileSync(join(notesDir, file), 'utf8')
+  const files = () => readdirSync(notesDir).filter((file) => file.endsWith('.md')).sort()
+  global('Style guide.md', '---\nname: Style\n---\n\nOld\n')
+  const asked = await tool('write_note', { name: 'style', body: 'New' })
+  expect(asked).toMatchObject({ isError: true })
+  expect(asked.text).toContain('give scope "global" to replace it')
+  expect(files()).toEqual(['Style guide.md'])
+  expect(read('Style guide.md')).toContain('Old')
+  // Replaced in its own file, whatever the capitals the name is given in.
+  const replaced = JSON.parse((await tool('write_note', { name: 'style', body: 'New', scope: 'global' })).text)
+  expect(replaced).toMatchObject({ replaced: true, saved: { scope: 'global' } })
+  expect(files()).toEqual(['Style guide.md'])
+  expect(read('Style guide.md')).toContain('New')
+  const second = JSON.parse((await tool('write_note', { name: 'Style', body: 'Ours', scope: 'space' })).text)
+  expect(second).toMatchObject({ replaced: false, saved: { scope: 'space' } })
+  expect(second.alsoNamed).toContain('Style guide.md')
+  // Now this space's own is the one meant.
+  expect((await tool('write_note', { name: 'Style', body: 'Ours again' })).isError).toBe(false)
+  expect(read('style.md')).toContain('Ours again')
+  expect(read('Style guide.md')).toContain('New')
+})
+
+it('write_note refuses to guess between two notes of one name', async () => {
+  const { global, tool, notesDir } = await startNotes()
+  global('A/readme.md', 'one\n')
+  global('B/readme.md', 'two\n')
+  const answer = await tool('write_note', { name: 'readme', body: 'New', scope: 'global' })
+  expect(answer).toMatchObject({ isError: true })
+  expect(answer.text).toContain('A/readme.md, B/readme.md')
+  expect(readFileSync(join(notesDir, 'A/readme.md'), 'utf8')).toBe('one\n')
 })

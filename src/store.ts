@@ -464,7 +464,8 @@ export function find(notes: Note[], name: unknown) {
 }
 
 // Saves a note. replacing: the note being edited, removed if its file changed. scope (or spaces) says where a new note
-// shows: 'space' in the chat's space alone, 'global' in every space; a note being replaced keeps the spaces it has. A
+// shows: 'space' in the chat's space alone, 'global' in every space; a note being replaced keeps the spaces it has, and its
+// description when none is given. A
 // note keeps its file (and folder) while its name stays; a new name makes a new file from the name, in the same folder.
 // Another note the chat reaches, with the same reach, already in the file the name makes is never overwritten: it's
 // refused when that note has another name (names that differ only in punctuation, such as "C++ tests" and "C tests",
@@ -484,23 +485,24 @@ export function saveNote(
   if (!name) throw new Error('A note needs a name')
   // A note from elsewhere may have a longer name or description, or a name of signs alone: it can still be saved as it is.
   if (name.length > MAX_NAME && name !== replacing?.name) throw new Error(`A note's name is at most ${MAX_NAME} characters`)
-  const description = oneLine(input.description)
-  if (description.length > MAX_DESCRIPTION && description !== oneLine(replacing?.description)) throw new Error(`A note's description is one line of at most ${MAX_DESCRIPTION} characters`)
   const slug = slugOf(name)
   if (!slug && name !== replacing?.name) throw new Error('A note\'s name needs a letter or digit')
   const space = chainOf(host, chatId)[0]
   if (!space) throw new Error(`Unknown chat "${chatId}"`)
   const asked: NoteScope = input.scope === 'global' || input.scope === 'all' ? 'global' : input.scope === 'space' ? 'space' : hasSpaceNotes(space) ? 'space' : 'global'
-  const scope: NoteScope = input.spaces ? scopeOf(input.spaces) : replacing ? replacing.scope : asked
-  if (!input.spaces && !replacing && scope === 'space' && !hasSpaceNotes(space)) {
+  const notes = notesFor(host, chatId)
+  // write_note naming a note that's already there replaces that one, in its own file.
+  const target = replacing ?? (sameName === 'replace' ? namesake(notes, name, asked, input.scope !== undefined) : undefined)
+  // Left out, the note being replaced keeps the one it has.
+  const description = oneLine(input.description ?? target?.description)
+  if (description.length > MAX_DESCRIPTION && description !== oneLine(target?.description)) throw new Error(`A note's description is one line of at most ${MAX_DESCRIPTION} characters`)
+  const scope: NoteScope = input.spaces ? scopeOf(input.spaces) : target ? target.scope : asked
+  if (!input.spaces && !target && scope === 'space' && !hasSpaceNotes(space)) {
     throw new Error(`${space.name} has no space of its own; save the note for all spaces`)
   }
-  const notes = notesFor(host, chatId)
   const pool = notesIn(globalDir(host))
-  // write_note naming a note that's already there replaces that one, in its own file.
-  const target = replacing ?? (sameName === 'replace' ? notes.find((n) => n.scope === scope && n.name.toLowerCase() === name.toLowerCase()) : undefined)
   const spaces: NoteSpaces = input.spaces ?? target?.spaces ?? (scope === 'global' ? 'all' : [space.id])
-  const keepsFile = !!target && target.name === name
+  const keepsFile = !!target && (target.name === name || !replacing)
   const folder = target ? (target.folder ?? '') : asSpelled(pool, folderName(input.folder))
   let file = keepsFile ? target!.file : `${folder ? `${folder}/` : ''}${slug}.md`
   // The note already in that file: the one written just so, else one the disk may not tell from it.
@@ -546,6 +548,19 @@ export function saveNote(
   const saved = after.find((note) => note.key === key) ?? after.find((note) => sameFile(note.file, file))
   if (!saved) throw new Error('The note was saved but can\'t be read back')
   return saved
+}
+
+// The note write_note replaces: the one of that name (letter case aside) with the reach asked for, or with the usual one.
+// What it can't tell it asks: whether a note with the other reach is meant, or which of two alike.
+function namesake(notes: Note[], name: string, scope: NoteScope, scopeGiven: boolean): Note | undefined {
+  const named = notes.filter((note) => note.name.toLowerCase() === name.toLowerCase())
+  const found = named.filter((note) => note.scope === scope)
+  if (!found.length && !scopeGiven && named[0]) {
+    const other = named[0].scope
+    throw new Error(`A note named "${named[0].name}" is already there, shared with ${other === 'global' ? 'all spaces' : 'some spaces'}: give scope "${other}" to replace it, or scope "${scope}" to make a second one`)
+  }
+  if (found.length > 1) throw new Error(`More than one note is named "${name}" (${found.map((note) => note.file).join(', ')}): pick another name`)
+  return found[0]
 }
 
 const onDisk = (host: ExtensionHost, file: string) => existsSync(join(globalDir(host), ...file.split('/')))

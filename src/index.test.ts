@@ -663,7 +663,7 @@ it('points links at a renamed note in every note that sees it, never in code or 
   await tool(other, 'write_note', { name: 'Links', body: 'Also [[style]]' })
   // A space with its own note named Style keeps its links pointing there.
   const third = create('Third')
-  await tool(third, 'write_note', { name: 'Style', body: 'Ours' })
+  await tool(third, 'write_note', { name: 'Style', body: 'Ours', scope: 'space' })
   await tool(third, 'write_note', { name: 'Uses', body: '[[Style]]' })
   await panel(app, { name: 'open', value: 'global:style.md' })
   const shown = JSON.stringify(await panel(app, { name: 'rename-open', value: 'Writing style' }))
