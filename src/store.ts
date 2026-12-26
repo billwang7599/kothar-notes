@@ -47,13 +47,19 @@ const SKIPPED_DIRS = new Set(['.obsidian', '.trash', 'node_modules'])
 // What an import copies besides notes: pictures and PDFs a note may show or link.
 const ATTACHMENT = /\.(png|jpe?g|gif|webp|svg|avif|bmp|pdf)$/i
 
-export const slugOf = (name: string) =>
-  name
+/** A name as its file has it: letters and digits of any script, dashes between. Latin letters lose their accents. */
+export const slugOf = (name: string) => {
+  const plain = name
     .toLowerCase()
     .normalize('NFKD')
-    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/(\p{Script=Latin})\p{M}+/gu, '$1')
+    .normalize('NFC')
+    .replace(/[^\p{L}\p{N}\p{M}]+/gu, '-')
     .replace(/^-+|-+$/g, '')
-    .slice(0, 60)
+  return [...plain].slice(0, MAX_SLUG).join('')
+}
+// In letters, whatever the script: the longest take four bytes each, and a disk's file names end at 255.
+const MAX_SLUG = 60
 
 export const oneLine = (text: unknown) => String(text ?? '').replace(/\s+/g, ' ').trim()
 

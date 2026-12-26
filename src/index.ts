@@ -319,7 +319,8 @@ export function titleFrom(body: string): string {
   const line = oneLine(plain)
   if (line.length <= MAX_TITLE) return line
   const cut = line.slice(0, MAX_TITLE)
-  return cut.slice(0, cut.lastIndexOf(' ') > 20 ? cut.lastIndexOf(' ') : MAX_TITLE).trim()
+  // At a word's end, or, in a script written without spaces, at a whole letter.
+  return (cut.lastIndexOf(' ') > 20 ? cut.slice(0, cut.lastIndexOf(' ')) : cut.replace(/[\uD800-\uDBFF]$/, '')).trim()
 }
 
 // An agent's note change, listed on the changes line under its reply (Kothar's host.changed): a new or edited note

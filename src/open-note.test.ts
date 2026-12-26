@@ -163,6 +163,9 @@ it('names a new note from its first line, even when that text arrives after anot
   await act('open', 'global:Beta.md')
   await from(made, 'write', 'Groceries\n\nmilk')
   expect(file('groceries.md')).toContain('milk')
+  const again = await act('new', 'space')
+  await from(again, 'write', 'Список покупок\n\nмолоко')
+  expect(file('список-покупок.md')).toContain('молоко')
   expect(buttonsIn(made).some((b) => b.label === 'New note')).toBe(true)
 })
 

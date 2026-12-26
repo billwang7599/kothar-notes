@@ -1,6 +1,7 @@
 import { readdirSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { saveNote } from './store.ts'
+import { titleFrom } from './index.ts'
+import { nameFromFile, resolveLink, allNotes, saveNote, slugOf } from './store.ts'
 import { folder } from './test-folder.ts'
 
 // Which file a note's name gives it. These run on plain files, so on a Mac they meet a disk that doesn't tell capitals
@@ -44,5 +45,58 @@ describe('names that differ only in capitals', () => {
     const t = folder({ 'Daily/2026-01-01.md': 'new year\n' })
     expect(t.save({ name: 'Standup', body: 'x', folder: 'daily' })).toMatchObject({ file: 'Daily/standup.md', folder: 'Daily' })
     expect(readdirSync(t.dir)).toEqual(['Daily'])
+  })
+})
+
+describe('names in every script', () => {
+  const NAMES = {
+    'Список покупок': 'список-покупок.md',
+    'Λίστα αγορών': 'λίστα-αγορών.md',
+    '買い物リスト が': '買い物リスト-が.md',
+    '장보기 목록': '장보기-목록.md',
+    'قائمة التسوق': 'قائمة-التسوق.md',
+    'רשימת קניות': 'רשימת-קניות.md',
+    'हिन्दी सूची': 'हिन्दी-सूची.md',
+    'รายการซื้อของ': 'รายการซื้อของ.md',
+    'Crème brûlée': 'creme-brulee.md',
+    'How to run the tests!': 'how-to-run-the-tests.md',
+  }
+
+  it('names a note’s file in its own letters, and finds it again', () => {
+    const t = folder()
+    for (const [name, file] of Object.entries(NAMES)) {
+      expect(t.save({ name, body: name })).toMatchObject({ name, file: file.normalize('NFC') })
+      expect(resolveLink(allNotes(t.host), name)?.name).toBe(name)
+    }
+    expect(Object.keys(t.all())).toHaveLength(Object.keys(NAMES).length)
+  })
+
+  it('keeps two names apart that share only their digits', () => {
+    const t = folder()
+    t.save({ name: '日本 2026', body: 'one' })
+    t.save({ name: '中国 2026', body: 'two' })
+    expect(Object.keys(t.all())).toEqual(['中国-2026.md', '日本-2026.md'])
+  })
+
+  it('leaves notes saved before in the files they have', () => {
+    const before = { '2026.md': '---\nname: 日本 2026\n---\n\nold\n', 're-sume.md': '---\nname: Résumé\n---\n\nold\n' }
+    const t = folder(before)
+    for (const name of ['日本 2026', 'Résumé']) t.save({ name, description: '', body: 'typed\n' }, t.named(name))
+    saveNote(t.host, 'main', { name: 'Résumé', body: 'by an agent\n' })
+    expect(t.all()).toEqual({ '2026.md': '---\nname: 日本 2026\n---\n\ntyped\n', 're-sume.md': '---\nname: Résumé\n---\n\nby an agent\n' })
+  })
+
+  it('takes a title from the first line in any script, cut at a whole letter', () => {
+    expect(titleFrom('# Список покупок\n\nмолоко')).toBe('Список покупок')
+    expect(titleFrom('𠮷'.repeat(40))).toBe('𠮷'.repeat(30))
+    expect(titleFrom(`a${'𠮷'.repeat(40)}`)).toBe(`a${'𠮷'.repeat(29)}`)
+    expect(nameFromFile('q3.md', '# План на квартал')).toBe('План на квартал')
+  })
+
+  it('keeps file names short enough for the disk', () => {
+    expect(Buffer.byteLength(slugOf('𠮷'.repeat(80)))).toBeLessThan(245)
+    const t = folder()
+    t.save({ name: '𠮷'.repeat(40), body: 'x' })
+    expect(Object.keys(t.all())).toHaveLength(1)
   })
 })
