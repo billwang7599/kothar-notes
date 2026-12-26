@@ -2,9 +2,9 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
-import { backlinksOf, filesIn, MAX_LISTED, mentionsOf, notesIn, parsedAt, resolveLink, textOf, type Note } from './index.ts'
+import { backlinksOf, filesIn, importFolder, leftOutOf, MAX_LISTED, mentionsOf, notesIn, parsedAt, resolveLink, textOf, type Note } from './index.ts'
 import { folder } from './test-folder.ts'
-import { buttonsIn, rowsOf, startNotes } from './test-popup.ts'
+import { buttonsIn, rowsOf, startNotes, textsIn } from './test-popup.ts'
 
 const note = (name: string, file: string, scope: 'global' | 'space' = 'global'): Note => ({ key: `${scope}:${file}`, name, description: '', scope, spaces: scope === 'global' ? 'all' : ['s'], file, path: `/x/${file}` })
 
@@ -49,6 +49,7 @@ it('lists a folder’s own notes before a sub-folder that would fill the limit',
     const files = filesIn(dir)
     expect(files).toHaveLength(5000)
     expect(files[0]).toBe('z-top.md')
+    expect(leftOutOf(dir)).toEqual({ over: 6, deep: 0 })
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -102,4 +103,31 @@ it('finds links and mentions the same as reading every note anew', () => {
   expect(mentionsOf(notes, plan).map((n) => n.file)).toEqual(['named.md'])
   expect(backlinksOf(notes, plan, read)).toEqual(backlinksOf(notes, plan))
   expect(mentionsOf(notes, plan, read)).toEqual(mentionsOf(notes, plan))
+})
+
+const DEEP = '1/2/3/4/5/6/7/'
+
+it('says under the list how many notes aren’t shown, and why', async () => {
+  const { global, panel } = await startNotes()
+  global('1/2/3/4/5/6/there.md', 'x')
+  const said = (view: Parameters<typeof textsIn>[0]) => textsIn(view).find((text) => text.includes('shown'))
+  expect(said(await panel({ opened: true }))).toBeUndefined()
+  global(`${DEEP}one.md`, 'x')
+  expect(said(await panel({ opened: true }))).toBe('1 note isn’t shown: it’s more than 6 folders deep. Show folder has every file.')
+  global(`${DEEP}8/two.md`, 'x')
+  expect(said(await panel({ opened: true }))).toBe('2 notes aren’t shown: they’re more than 6 folders deep. Show folder has every file.')
+})
+
+it('says how many notes an import left out, and imports the rest', async () => {
+  const { garage, notesDir, act } = await startNotes()
+  const from = join(garage, 'vault')
+  mkdirSync(join(from, DEEP), { recursive: true })
+  writeFileSync(join(from, DEEP, 'deep.md'), 'x')
+  writeFileSync(join(from, DEEP, 'deep.png'), 'x')
+  for (let i = 0; i < 5; i++) writeFileSync(join(from, `n${i}.md`), 'x')
+  expect(textsIn(await act('import', from))).toContain('Imported 5 notes. 1 note wasn’t imported: it’s more than 6 folders deep')
+  expect(filesIn(notesDir)).toHaveLength(5)
+  for (let i = 0; i < 5000; i++) writeFileSync(join(from, `m${i}.md`), 'x')
+  const result = importFolder(from, join(garage, 'elsewhere'))
+  expect([result.notes, result.left]).toEqual([5000, { over: 5, deep: 1 }])
 })

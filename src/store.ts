@@ -43,6 +43,8 @@ export const MAX_DESCRIPTION = 200
 // How deep sub-folders are read, and how many files at most, so a huge folder dropped in can't stall the popup.
 const MAX_DEPTH = 6
 const MAX_FILES = 5000
+// How many of the files and folders past those are looked at, to say how many notes are left out.
+const MAX_COUNTED = 20_000
 // Folders never read as notes: Obsidian's settings and trash, and anything hidden.
 const SKIPPED_DIRS = new Set(['.obsidian', '.trash', 'node_modules'])
 // What an import copies besides notes: pictures and PDFs a note may show or link.
@@ -219,9 +221,22 @@ export const showsIn = (note: { spaces: NoteSpaces }, spaceId: string | undefine
 
 const scopeOf = (spaces: NoteSpaces): NoteScope => (spaces === 'all' ? 'global' : 'space')
 
+/** Notes that aren't read: past the first MAX_FILES, or in folders too deep. more: there are more still, not counted. */
+export type LeftOut = { over: number; deep: number; more?: true }
+
 /** Every note file under dir, as paths relative to it with / between folders, sub-folders included. */
-export function filesIn(dir: string): string[] {
+export const filesIn = (dir: string): string[] => look(dir).files
+
+function look(dir: string): { files: string[]; left: LeftOut } {
   const found: string[] = []
+  const left: LeftOut = { over: 0, deep: 0 }
+  let counted = 0
+  // Counts one more thing left out, until it's been enough.
+  const enough = () => {
+    if (++counted <= MAX_COUNTED) return false
+    left.more = true
+    return true
+  }
   const walk = (at: string, prefix: string, depth: number) => {
     let entries
     try {
@@ -231,18 +246,28 @@ export function filesIn(dir: string): string[] {
     }
     // A folder's own notes come before its sub-folders', so a big sub-folder can't push them past MAX_FILES.
     for (const entry of entries) {
-      if (found.length >= MAX_FILES) return
-      if (!entry.name.startsWith('.') && entry.isFile() && /\.md$/i.test(entry.name)) found.push(prefix + entry.name)
+      if (entry.name.startsWith('.') || !entry.isFile() || !/\.md$/i.test(entry.name)) continue
+      if (depth <= MAX_DEPTH && found.length < MAX_FILES) found.push(prefix + entry.name)
+      else if (enough()) return
+      else left[depth > MAX_DEPTH ? 'deep' : 'over']++
     }
     for (const entry of entries) {
-      if (found.length >= MAX_FILES) return
-      if (!entry.name.startsWith('.') && entry.isDirectory() && depth < MAX_DEPTH && !SKIPPED_DIRS.has(entry.name)) {
-        walk(join(at, entry.name), `${prefix}${entry.name}/`, depth + 1)
-      }
+      if (entry.name.startsWith('.') || !entry.isDirectory() || SKIPPED_DIRS.has(entry.name)) continue
+      if ((depth >= MAX_DEPTH || found.length >= MAX_FILES) && enough()) return
+      walk(join(at, entry.name), `${prefix}${entry.name}/`, depth + 1)
     }
   }
   if (existsSync(dir)) walk(dir, '', 0)
-  return found
+  return { files: found, left }
+}
+
+/** Why some notes aren't there, as a line to show, or nothing when they all are. */
+export function leftOutLine({ over, deep, more }: LeftOut, done: 'shown' | 'imported'): string | undefined {
+  const count = over + deep
+  if (!count) return undefined
+  const why = [over && `past the first ${MAX_FILES.toLocaleString('en-US')}`, deep && `more than ${MAX_DEPTH} folders deep`].filter(Boolean).join(' or ')
+  const not = done === 'shown' ? ['isn’t', 'aren’t'] : ['wasn’t', 'weren’t']
+  return `${more ? 'More than ' : ''}${count.toLocaleString('en-US')} ${count === 1 ? `note ${not[0]}` : `notes ${not[1]}`} ${done}: ${count === 1 ? 'it’s' : 'they’re'} ${why}`
 }
 
 // Each note file read lately, by path, with the stat it was read at: a file whose stat hasn't changed isn't read or
@@ -297,18 +322,19 @@ function noteAt(dir: string, file: string): Note | undefined {
 // The folder as last read, kept until the work at hand is over (the next turn of the event loop): an action and the
 // drawing after it read thousands of files' details once, not once per question. What Notes itself writes meanwhile is
 // taken in by reread (one file) or rereadAll.
-let read: { dir: string; notes: Map<string, Note> } | undefined
+let read: { dir: string; notes: Map<string, Note>; left: LeftOut } | undefined
 
-function folderAt(dir: string): Map<string, Note> {
-  if (read?.dir === dir) return read.notes
+function folderAt(dir: string) {
+  if (read?.dir === dir) return read
   const notes = new Map<string, Note>()
-  for (const file of filesIn(dir)) {
+  const { files, left } = look(dir)
+  for (const file of files) {
     const note = noteAt(dir, file)
     if (note) notes.set(file, note)
   }
   if (!read) setImmediate(rereadAll).unref()
-  read = { dir, notes }
-  return notes
+  read = { dir, notes, left }
+  return read
 }
 
 /** Call after writing, moving or removing note files, and before an action that changes some. */
@@ -324,7 +350,10 @@ function reread(dir: string, file: string) {
 }
 
 /** Every note in a notes folder, each with the spaces it shows in. */
-export const notesIn = (dir: string): Note[] => [...folderAt(dir).values()]
+export const notesIn = (dir: string): Note[] => [...folderAt(dir).notes.values()]
+
+/** How many notes in a notes folder notesIn leaves out. */
+export const leftOutOf = (dir: string): LeftOut => folderAt(dir).left
 
 /** What tells whether anything in a notes folder changed: every file's name, size and time. */
 export const signatureOf = (dir: string) =>
@@ -1049,7 +1078,8 @@ export function hitsIn(note: Note, query: string, maxHits = 3, maxChars = 200) {
 export const wordCount = (text: string) => text.match(/[\p{L}\p{N}][\p{L}\p{N}'’_-]*/gu)?.length ?? 0
 
 // written: the notes it copied, by path.
-export type ImportResult = { notes: number; attachments: number; skipped: number; written: string[] }
+// left: the notes it didn't.
+export type ImportResult = { notes: number; attachments: number; skipped: number; written: string[]; left: LeftOut }
 
 /**
  * Copies a folder of Markdown files (an Obsidian vault, a Bear or Notes export) into a notes folder, sub-folders kept,
@@ -1064,19 +1094,29 @@ export function importFolder(from: string, to: string): ImportResult {
   const realTarget = realOf(target)
   const inside = (a: string, b: string) => a === b || a.startsWith(b + sep)
   if (inside(realTarget, source) || inside(source, realTarget)) throw new Error('Pick a folder outside the notes folder')
-  const result: ImportResult = { notes: 0, attachments: 0, skipped: 0, written: [] }
+  const result: ImportResult = { notes: 0, attachments: 0, skipped: 0, written: [], left: { over: 0, deep: 0 } }
   let seen = 0
+  let counted = 0
   const walk = (at: string, depth: number) => {
     for (const entry of readdirSync(at, { withFileTypes: true })) {
-      if (seen >= MAX_FILES) return
       if (entry.name.startsWith('.') || SKIPPED_DIRS.has(entry.name)) continue
+      // Past what's taken, the notes left are only counted.
+      const past = depth > MAX_DEPTH || seen >= MAX_FILES
+      if (past && ++counted > MAX_COUNTED) {
+        result.left.more = true
+        return
+      }
       const path = join(at, entry.name)
       if (entry.isDirectory()) {
-        if (depth < MAX_DEPTH) walk(path, depth + 1)
+        walk(path, depth + 1)
         continue
       }
       const note = /\.md$/i.test(entry.name)
       if (!entry.isFile() || (!note && !ATTACHMENT.test(entry.name))) continue
+      if (past) {
+        if (note) result.left[depth > MAX_DEPTH ? 'deep' : 'over']++
+        continue
+      }
       seen++
       const rel = relative(source, path)
       let dest = join(target, rel)

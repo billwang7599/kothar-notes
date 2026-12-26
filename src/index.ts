@@ -22,6 +22,8 @@ import {
   fuzzyRanges,
   headingsIn,
   hitsIn,
+  leftOutLine,
+  leftOutOf,
   linkMention,
   mentionsOf,
   PASTED_PICTURE,
@@ -559,6 +561,7 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
           },
         ]
       : []
+    const leftOut = leftOutLine(leftOutOf(globalDir(host)), 'shown')
     const query = oneLine(state.query)
     // Typing a name no note has offers to make it, as a quick switcher does; a search with filters only finds.
     const offerNew =
@@ -663,6 +666,7 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
           : []),
         listing,
         ...showAll,
+        ...(leftOut ? [{ type: 'text' as const, text: `${leftOut}. Show folder has every file.`, tone: 'muted' as const, small: true }] : []),
       ],
     }
   }
@@ -1554,7 +1558,8 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
                 const parts = [`${result.notes} ${result.notes === 1 ? 'note' : 'notes'}`]
                 if (result.attachments) parts.push(`${result.attachments} ${result.attachments === 1 ? 'picture or file' : 'pictures and files'}`)
                 const skipped = result.skipped ? `; ${result.skipped} already here` : ''
-                state.notice = { text: `Imported ${parts.join(' and ')}${skipped}`, tone: 'muted' }
+                const left = leftOutLine(result.left, 'imported')
+                state.notice = { text: `Imported ${parts.join(' and ')}${skipped}${left ? `. ${left}` : ''}`, tone: left ? 'warning' : 'muted' }
               } catch (error) {
                 state.notice = { text: errorText(error), tone: 'error' }
               }
