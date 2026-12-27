@@ -8,6 +8,7 @@ import type { Adapter, ClientMessage, CoreMessage } from '@kothar/core/shared'
 import { sandboxingMachine } from '@kothar/core/test-machine'
 import { until } from '@kothar/core/test-wait'
 import { createNotesExtension, deletedLine, nameFromFile, parseNote } from './index.ts'
+import { asSent } from './test-popup.ts'
 
 const cleanups: (() => void | Promise<void>)[] = []
 afterEach(async () => {
@@ -49,7 +50,7 @@ async function start() {
     const where = { chatId, extension: 'notes', panel: 'notes' }
     handle(
       request?.action
-        ? ({ type: 'extension.panel.action', ...where, action: request.action } as ClientMessage)
+        ? ({ type: 'extension.panel.action', ...where, action: asSent(shown().map((m) => (m.type === 'extension.panel' ? m.view : undefined)), request.action) } as ClientMessage)
         : ({ type: 'extension.panel.get', ...where, ...(request?.opened && { opened: true }) } as ClientMessage),
     )
     await until(() => shown().length > seen, { tries: 600 })
@@ -128,9 +129,9 @@ it('renames the open note in place from its heading, and edits its description a
   global('ship.md', '---\nname: Ship\n---\n\nFriday')
   const open = await panel({ action: { name: 'open', value: 'global:ship.md' } })
   // The heading renames in place; the ⋯'s Rename opens that field rather than a form.
-  expect(viewsIn(open).find((v) => v.type === 'heading')).toMatchObject({ text: 'Ship', rename: 'rename-open' })
+  expect(viewsIn(open).find((v) => v.type === 'heading')).toMatchObject({ text: 'Ship', rename: expect.stringMatching(/^rename-open@/) })
   const menu = viewsIn(open).find((v) => v.type === 'menu' && v.label === 'More for Ship')
-  expect(menu?.type === 'menu' && menu.items).toContainEqual({ label: 'Rename', rename: 'rename-open' })
+  expect(menu?.type === 'menu' && menu.items).toContainEqual({ label: 'Rename', rename: expect.stringMatching(/^rename-open@/) })
   expect(menu?.type === 'menu' && menu.items.some((i) => 'label' in i && i.label === 'Add description…')).toBe(true)
   expect(viewsIn(open).some((v) => v.type === 'form')).toBe(false)
 

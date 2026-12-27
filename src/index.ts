@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type { ChatDetail, Extension, ExtensionAction, ExtensionHost, ExtensionListItem, ExtensionValues, ExtensionView } from '@kothar/extension-api'
 import {
@@ -13,15 +13,17 @@ import {
   passesFilters,
   templatesIn,
   chainOf,
-  filesIn,
   find,
+  freeFile,
   freeName,
-  frontMatterTags,
   globalDir,
   hasSpaceNotes,
+  frontMatterOf,
   fuzzyRanges,
   headingsIn,
   hitsIn,
+  leftOutLine,
+  leftOutOf,
   linkMention,
   mentionsOf,
   PASTED_PICTURE,
@@ -37,23 +39,24 @@ import {
   notesFor,
   noteToDelete,
   oneLine,
-  parsedAt,
   relink,
   relinkEverywhere,
+  rereadAll,
   removeNote,
   resolveLink,
   safeBody,
+  sameFile,
   saveNote,
   searchNotes,
   setSpaces,
-  slugOf,
+  signatureOf,
   snippetOf,
   SORTS,
   sortNotes,
   showsIn,
   spacesWithNotes,
-  tagsIn,
   tagsOf,
+  textOf,
   unshareSpace,
   wordCount,
   wordRanges,
@@ -83,6 +86,8 @@ const PREFS = '.prefs.json'
 const NOTE_SORTS = [byNameSort('title', 'Name'), byDate('created', 'Created'), byDate('edited', 'Last changed')]
 // A new note's name while it has none of its own; its first line names it as the user types.
 const UNTITLED = 'Untitled'
+// How much of a note's name goes into the name of a copy of it, so the rest fits MAX_NAME.
+const MAX_KEPT_NAME = 50
 const MAX_TITLE = 60
 // The open note renamed in place from its heading: the new name.
 const RENAME_OPEN = 'rename-open'
@@ -94,6 +99,10 @@ const EDITOR_SENT = ['write', 'keep', 'picture']
 const LOOKING = ['search', 'tag', 'sort-notes', 'rows']
 // A list row renamed in place: { key, text }.
 const RENAME_ROW = 'rename-row'
+// How many ways the editor can sit in the view, one per note opened in turn (see nested).
+const EDITOR_PLACES = 8
+// How many editors' notes are remembered, so a late save still finds its own.
+const MAX_DOCS = 500
 // How many notes a list section draws before a Show all button, so a big folder opens at once; search reaches the rest.
 export const MAX_LISTED = 200
 // A note with this many headings gets an outline to jump by.
@@ -112,23 +121,10 @@ const MAX_PICTURE_BASE64 = Math.ceil((10 * 1024 * 1024 * 4) / 3) + 4
 export function noteWatcher(onChange: (owner: string) => void, intervalMs = 2000) {
   const watched = new Map<string, { owner: string; seen: string }>()
   let timer: ReturnType<typeof setInterval> | undefined
-  const signature = (dir: string) => {
-    try {
-      return filesIn(dir)
-        .map((file) => {
-          const stat = statSync(join(dir, file))
-          return `${file}:${stat.size}:${stat.mtimeMs}`
-        })
-        .sort()
-        .join('\n')
-    } catch {
-      return ''
-    }
-  }
   const check = () => {
     const owners = new Set<string>()
     for (const [dir, entry] of watched) {
-      const now = signature(dir)
+      const now = signatureOf(dir)
       if (now === entry.seen) continue
       entry.seen = now
       owners.add(entry.owner)
@@ -143,14 +139,14 @@ export function noteWatcher(onChange: (owner: string) => void, intervalMs = 2000
   return {
     add(dir: string, owner: string) {
       if (watched.has(dir)) return
-      watched.set(dir, { owner, seen: signature(dir) })
+      watched.set(dir, { owner, seen: signatureOf(dir) })
       if (timer) return
       timer = setInterval(check, intervalMs)
       timer.unref?.()
     },
     // Takes in a change Kothar made itself, so it isn't reported back as one from outside.
     seen() {
-      for (const [dir, entry] of watched) entry.seen = signature(dir)
+      for (const [dir, entry] of watched) entry.seen = signatureOf(dir)
     },
     // Stops watching what belongs to the owner: a space that was deleted.
     forget(owner: string) {
@@ -168,17 +164,17 @@ export function noteWatcher(onChange: (owner: string) => void, intervalMs = 2000
 type PopupState = {
   // Not drawn yet: its first look opens the note last edited, as a notes app opens where you were.
   fresh?: boolean
-  // The open note's key, and the editor's key for it: kept through a rename or move, so the editor (its cursor, its
-  // undo) stays as it is.
+  // The open note's key, and its editor's id (Doc): kept through a rename or move, so the editor (its cursor, its undo)
+  // stays as it is.
   open?: string
   doc?: string
+  // Where the editor sits in the view: another place for each note opened (see nested).
+  place?: number
   query: string
   // The open note's description being edited, and why saving it failed.
   describing?: { error?: string }
   // Why renaming the open note in place failed, under its heading until the next action.
   renameError?: string
-  // The open note was made here and is still named Untitled: its first line names it.
-  auto?: string
   // The last note deleted here, to bring back, and the notes still linking to it.
   deleted?: { name: string; scope: NoteScope; file: string; text: string; linkedFrom: string[] }
   // A line about the last thing done that's worth saying (an import, a conflict, an undo), with its tone.
@@ -195,6 +191,41 @@ type PopupState = {
   opens?: number
   // The open note's "Shared with" list shows in place of its text, by the note's key.
   sharing?: string
+}
+
+// An editor the popup drew, and the note its text belongs to. What an editor sends names its Doc (write@<id>), so a save
+// that arrives after another note was opened, or after its own was renamed, still goes to the note it was typed in.
+type Doc = {
+  note: Note
+  // The editor's key in the view: the note's key as it opened, so its cursor is remembered per note.
+  editor: string
+  // The note was made here and is still named Untitled: its first line names it.
+  auto?: boolean
+  // The text the editor last had from Notes or sent to it, and the one before a change made outside that it was shown.
+  shown?: string
+  before?: string
+}
+
+// The editor, wrapped in as many plain stacks as its place says. Kothar's window reuses an editor drawn in the same spot,
+// and it then sends what was typed in the last note as the next one's. In another spot, the last one closes first and
+// sends its text as its own.
+export const nested = (editor: ExtensionView, place: number): ExtensionView => (place ? { type: 'stack', gap: 'normal', children: [nested(editor, place - 1)] } : editor)
+
+/** How much of a version isn't in the text: what's between the start and the end they share. */
+export function missingFrom(version: string, text: string): number {
+  const most = Math.min(version.length, text.length)
+  let start = 0
+  while (start < most && version[start] === text[start]) start++
+  let end = 0
+  while (end < most - start && version[version.length - 1 - end] === text[text.length - 1 - end]) end++
+  return version.length - start - end
+}
+
+// Whether the text was typed over the version from before an outside change, not over the change itself: it keeps most
+// of the one and lacks more of the other.
+const typedOver = (before: string, outside: string, text: string) => {
+  const lost = missingFrom(before, text)
+  return lost * 2 <= before.length && missingFrom(outside, text) > lost
 }
 
 // The editor's width and size from Notes' settings; anything unknown reads as the default (Medium, Default).
@@ -254,6 +285,9 @@ const filteredBy = (notes: Note[], input: { tag?: unknown; folder?: unknown }, q
   })
 }
 
+// Names in order, for thousands of them: one collator, not one per comparison.
+const byLabel = new Intl.Collator().compare
+
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error))
 
 // The Undo line's text: the note deleted, and up to two notes whose [[links]] to it now lead nowhere.
@@ -276,7 +310,8 @@ export function titleFrom(body: string): string {
   const line = oneLine(plain)
   if (line.length <= MAX_TITLE) return line
   const cut = line.slice(0, MAX_TITLE)
-  return cut.slice(0, cut.lastIndexOf(' ') > 20 ? cut.lastIndexOf(' ') : MAX_TITLE).trim()
+  // At a word's end, or, in a script written without spaces, at a whole letter.
+  return (cut.lastIndexOf(' ') > 20 ? cut.slice(0, cut.lastIndexOf(' ')) : cut.replace(/[\uD800-\uDBFF]$/, '')).trim()
 }
 
 // An agent's note change, listed on the changes line under its reply (Kothar's host.changed): a new or edited note
@@ -308,6 +343,47 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
     const list = (known.get(path) ?? []).filter((t) => t !== text)
     list.push(text)
     known.set(path, list.slice(-KNOWN_VERSIONS))
+  }
+  // Every editor drawn lately, by id. The ids differ between runs, so one from before a restart is never taken for a new one.
+  const docs = new Map<string, Doc>()
+  const run = Date.now().toString(36)
+  let opened = 0
+  const docOf = (state: PopupState) => (state.doc === undefined ? undefined : docs.get(state.doc))
+  // A new editor for a note, as the one its popup shows.
+  const newEditor = (state: PopupState, note: Note) => {
+    const id = `${run}-${++opened}`
+    docs.set(id, { note, editor: note.key })
+    for (const old of [...docs.keys()].slice(0, Math.max(0, docs.size - MAX_DOCS))) docs.delete(old)
+    state.doc = id
+    state.place = ((state.place ?? 0) + 1) % EDITOR_PLACES
+  }
+  // The text the editor is shown. One that isn't what it had was written outside it.
+  const show = (doc: Doc, text: string) => {
+    if (doc.shown !== undefined && doc.shown !== text) doc.before ??= doc.shown
+    doc.shown = text
+  }
+  const sent = (doc: Doc, text: string) => {
+    doc.shown = text
+    delete doc.before
+  }
+  // A note saved under another name or in another file: every editor and popup that has it goes along.
+  const follow = (from: Note, to: Note) => {
+    for (const doc of docs.values()) if (doc.note.key === from.key) doc.note = to
+    if (from.key === to.key) return
+    known.set(to.path, [...(known.get(from.path) ?? [])])
+    for (const state of states.values()) {
+      if (state.open === from.key) state.open = to.key
+      if (state.sharing === from.key) state.sharing = to.key
+    }
+  }
+  // An editor's note as it is now, or undefined when it's gone. One moved or renamed outside Kothar is still the same
+  // file, with the text the editor was last shown.
+  const noteIn = (notes: Note[], doc: Doc): Note | undefined => {
+    const here = notes.find((note) => note.key === doc.note.key)
+    if (here) return here
+    const moved = doc.note.id === undefined ? undefined : notes.find((note) => note.id === doc.note.id && safeBody(note) === doc.shown)
+    if (moved) follow(doc.note, moved)
+    return moved
   }
   let hostOf: ExtensionHost | undefined
   // One folder holds every note: a change in it redraws every chat's popup.
@@ -351,23 +427,23 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
   // Each note's text, tags and where it shows, read once per draw, and the notes a search matches: its words in a
   // note's name, text, tags or spaces' names, then its #tag and in:space filters, best matches first.
   const lookup = (host: ExtensionHost, notes: Note[]) => {
-    const bodies = new Map(notes.map((note) => [note.key, safeBody(note)]))
-    const tagged = new Map(
-      notes.map((note) => {
-        let extra: string[] | undefined
-        try {
-          extra = parsedAt(note.path, note.file).extra
-        } catch {
-          // Gone meanwhile.
-        }
-        return [note.key, [...new Set([...frontMatterTags(extra), ...tagsIn(bodies.get(note.key)!)])]]
-      }),
-    )
-    const where = new Map(notes.map((note) => [note.key, whereKeys(host, note)]))
-    const names = new Map(notes.map((note) => [note.key, note.spaces === 'all' ? 'All spaces' : liveSpacesOf(host, note).map((space) => space.name).join('\n')]))
+    const bodies = new Map(notes.map((note) => [note.key, textOf(note)]))
+    const tagged = new Map(notes.map((note) => [note.key, tagsOf(note)]))
+    // Notes shared with the same spaces show in the same places: looked up once.
+    const places = new Map<string, { keys: string[]; names: string }>()
+    const placeOf = (note: Note) => {
+      const key = String(note.spaces)
+      let place = places.get(key)
+      if (!place) {
+        place = { keys: whereKeys(host, note), names: note.spaces === 'all' ? 'All spaces' : liveSpacesOf(host, note).map((space) => space.name).join('\n') }
+        places.set(key, place)
+      }
+      return place
+    }
+    const where = new Map(notes.map((note) => [note.key, placeOf(note).keys]))
     const matching = (query: string) => {
       const parsed = parseQuery(query)
-      const searchable = (note: Note) => [bodies.get(note.key)!, ...tagged.get(note.key)!.map((tag) => `#${tag}`), names.get(note.key)!].join('\n')
+      const searchable = (note: Note) => [bodies.get(note.key)!, ...tagged.get(note.key)!.map((tag) => `#${tag}`), placeOf(note).names].join('\n')
       const matched = searchNotes(notes, parsed.text, searchable, true).filter(
         (note) => passesFilters(note, tagged.get(note.key)!, parsed) && inSpaces(where.get(note.key)!, parsed.spaces),
       )
@@ -485,6 +561,7 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
           },
         ]
       : []
+    const leftOut = leftOutLine(leftOutOf(globalDir(host)), 'shown')
     const query = oneLine(state.query)
     // Typing a name no note has offers to make it, as a quick switcher does; a search with filters only finds.
     const offerNew =
@@ -589,6 +666,7 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
           : []),
         listing,
         ...showAll,
+        ...(leftOut ? [{ type: 'text' as const, text: `${leftOut}. Show folder has every file.`, tone: 'muted' as const, small: true }] : []),
       ],
     }
   }
@@ -625,7 +703,7 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
 
   // The open note's spaces, each with a switch, in place of its text: All spaces (new ones too), then every space, this
   // one marked. Home isn't one: it sees every note. It stays open across switches until Done.
-  const sharingList = (host: ExtensionHost, note: Note, ownId: string | undefined): ExtensionView => {
+  const sharingList = (host: ExtensionHost, note: Note, ownId: string | undefined, share: string): ExtensionView => {
     const all = note.spaces === 'all'
     return {
       type: 'stack',
@@ -649,13 +727,13 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
               key: 'all',
               label: 'All spaces',
               description: 'New spaces too',
-              button: { label: 'All spaces', switch: true, pressed: all, action: { name: 'share', value: 'all' } },
+              button: { label: 'All spaces', switch: true, pressed: all, action: { name: share, value: 'all' } },
             },
             ...spacesOf(host).map((space) => ({
               key: space.id,
               label: space.name,
               ...(space.id === ownId && { badges: [{ text: 'This space', tone: 'muted' as const }] }),
-              button: { label: space.name, switch: true, pressed: all || (note.spaces as string[]).includes(space.id), action: { name: 'share', value: space.id } },
+              button: { label: space.name, switch: true, pressed: all || (note.spaces as string[]).includes(space.id), action: { name: share, value: space.id } },
             })),
           ],
         },
@@ -678,8 +756,13 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
     const own = chainOf(host, chat.id)[0]
     const ownId = hasSpaceNotes(own) ? own!.id : undefined
     const shared = sharedLabel(host, note, ownId)
-    const body = bodyOf(note)
+    const body = textOf(note)
     know(note.path, body)
+    const doc = docOf(state)!
+    doc.note = note
+    show(doc, body)
+    // An action on this note, whichever one is open when it arrives.
+    const on = (name: string) => `${name}@${state.doc}`
     const words = wordCount(body)
     const edited = note.edited ? `Edited ${host.time.agoSentence(note.edited, now())}` : ''
     const meta = [edited, `${words} ${words === 1 ? 'word' : 'words'}`].filter(Boolean).join(' · ')
@@ -697,7 +780,7 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
       justify: 'between',
       children: [
         // Renamed in place: F2 or a double-click on it, or Rename in its ⋯.
-        { type: 'heading', text: note.name, rename: RENAME_OPEN, ...(about && { hint: about }) },
+        { type: 'heading', text: note.name, rename: on(RENAME_OPEN), ...(about && { hint: about }) },
         {
           type: 'row',
           children: [
@@ -718,7 +801,7 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
                       },
                     ]),
                 { label: note.pinned ? 'Unpin' : 'Pin', action: { name: 'pin', value: note.key } },
-                { label: 'Rename', rename: RENAME_OPEN },
+                { label: 'Rename', rename: on(RENAME_OPEN) },
                 { label: note.description ? 'Edit description…' : 'Add description…', action: { name: 'describe' } },
                 { label: 'Show in Finder', action: { name: 'reveal', value: note.key }, hint: note.path },
                 { type: 'divider' as const },
@@ -729,7 +812,7 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
         },
       ],
     }
-    if (state.sharing === note.key) return { type: 'stack', gap: 'normal', children: [header, sharingList(host, note, ownId)] }
+    if (state.sharing === note.key) return { type: 'stack', gap: 'normal', children: [header, sharingList(host, note, ownId, on('share'))] }
     // The name renames in place on the heading; the one-line description, shown on hovering it, is edited here.
     const describe: ExtensionView[] = [
       ...(state.renameError ? [{ type: 'text' as const, text: state.renameError, tone: 'error' as const }] : []),
@@ -740,15 +823,15 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
               type: 'form' as const,
               key: `describe:${note.key}`,
               fields: [{ name: 'description', label: 'Description', value: note.description, placeholder: 'One line, optional' }],
-              submit: { label: 'Save', action: 'described' },
+              submit: { label: 'Save', action: on('described') },
               cancel: { label: 'Cancel', action: { name: 'cancel' } },
             },
           ]
         : []),
     ]
     const reach = reachOf(host, chat, note)
-    const backlinks = backlinksOf(reach, note, safeBody)
-    const mentions = mentionsOf(reach, note, safeBody)
+    const backlinks = backlinksOf(reach, note)
+    const mentions = mentionsOf(reach, note)
     const headings = headingsIn(body)
     const outline: ExtensionView[] =
       headings.length >= OUTLINE_MIN_HEADINGS
@@ -777,28 +860,27 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
       type: 'stack',
       gap: 'normal',
       children: [
-        header,
-        ...describe,
-        ...outline,
-        {
+        // In one stack, so a card that shows while the user types doesn't move the editor, which would start it over.
+        { type: 'stack', gap: 'normal', children: [header, ...describe, ...outline] },
+        nested({
           type: 'editor',
-          key: state.doc ?? note.key,
+          key: doc.editor,
           text: body,
-          change: 'write',
-          links: 'link',
+          change: on('write'),
+          links: on('link'),
           tags: 'tag',
           label: note.name,
           placeholder: 'Start typing. The first line names the note. [[Another note]] links, #tag tags',
           autofocus: !state.describing && !state.quiet,
-          completions: [...new Set(reach.filter((n) => n.key !== note.key).map((n) => n.name))].sort((a, b) => a.localeCompare(b)),
-          keep: 'keep',
+          completions: [...new Set(reach.filter((n) => n.key !== note.key).map((n) => n.name))].sort(byLabel),
+          keep: on('keep'),
           // Pictures sit beside the note, in attachments/; pasted ones are saved there.
           files: dirname(note.path),
-          paste: 'picture',
+          paste: on('picture'),
           width: lineWidthOf(values),
           size: textSizeOf(values),
           ...(state.jump && { jump: state.jump }),
-        },
+        }, state.place ?? 0),
         // Links to the note, folded under the text so it comes first, and only when there are any.
         ...(backlinks.length
           ? [
@@ -823,8 +905,8 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
                     type: 'list' as const,
                     label: 'Mentioned in',
                     items: mentions.map((n) => ({
-                      ...row(host, n, undefined, 'title', snippetOf(safeBody(n), note.name), note.name),
-                      button: { label: 'Link', action: { name: 'link-mention', value: n.key }, hint: `Make its first mention a [[link]] to “${note.name}”` },
+                      ...row(host, n, undefined, 'title', snippetOf(textOf(n), note.name), note.name),
+                      button: { label: 'Link', action: { name: on('link-mention'), value: n.key }, hint: `Make its first mention a [[link]] to “${note.name}”` },
                     })),
                   },
                 ],
@@ -841,7 +923,7 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
     const copy = saveNote(
       host,
       chatId,
-      { name: freeName(notes, note.scope, `${note.name} (changed outside)`.slice(0, MAX_NAME)), description: note.description, body, scope: note.scope, spaces: note.spaces },
+      { name: freeName(notes, note.scope, `${note.name.slice(0, MAX_KEPT_NAME)} (changed outside)`), description: note.description.slice(0, MAX_DESCRIPTION), body, scope: note.scope, spaces: note.spaces },
       undefined,
       'refuse',
       true,
@@ -849,13 +931,39 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
     state.notice = { text: `“${note.name}” changed outside Kothar while you typed. That version is kept as “${copy.name}”.`, tone: 'warning' }
   }
 
-  // Opens a note, as the editor's own (a new editor key) unless it's the same note under a new name.
-  const openNote = (state: PopupState, key: string) => {
-    state.open = key
-    state.doc = key
+  // Text typed in a note that's gone. One the user just deleted takes it along, for Undo; one deleted elsewhere is saved
+  // again, so nothing typed is lost.
+  const saveOrphan = (chatId: string, host: ExtensionHost, notes: Note[], doc: Doc | undefined, text: string, state: PopupState) => {
+    if (!text.trim()) return
+    const gone = doc?.note
+    const undo = gone && [...states.values()].find((s) => s.deleted?.file === gone.file)?.deleted
+    if (undo) {
+      undo.text = frontMatterOf(undo.text) + text
+      return
+    }
+    const own = chainOf(host, chatId)[0]
+    const spaces: NoteSpaces = gone?.spaces ?? (hasSpaceNotes(own) ? [own!.id] : 'all')
+    const name = freeName(notes, spaces === 'all' ? 'global' : 'space', gone?.name.slice(0, MAX_KEPT_NAME) ?? (titleFrom(text) || UNTITLED))
+    const saved = saveNote(host, chatId, { name, description: gone?.description.slice(0, MAX_DESCRIPTION), body: text, spaces }, undefined, 'refuse', true)
+    if (doc) {
+      doc.note = saved
+      sent(doc, text)
+    }
+    know(saved.path, text)
+    state.notice = {
+      text: gone ? `“${gone.name}” was deleted while you typed. Your text is kept as “${saved.name}”.` : `Your last typing is kept as “${saved.name}”.`,
+      tone: 'warning',
+    }
+    if (!state.open) openNote(state, saved)
+  }
+
+  // Opens a note, in an editor of its own unless it's the one already open.
+  const openNote = (state: PopupState, note: Note) => {
+    if (state.open !== note.key || !docOf(state)) newEditor(state, note)
+    state.open = note.key
+    delete docOf(state)!.auto
     delete state.jump
     delete state.describing
-    delete state.auto
     delete state.quiet
     delete state.sharing
   }
@@ -949,8 +1057,9 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
           'Saves one of the user’s notes, only when the user asks. Replaces a note of the same name; a name that would ' +
           'share another note’s file is refused. A new note: scope "space" (the default) shares it with this space alone; ' +
           '"global" (or "all") with every space. Home has no space: its new notes are for every space. A note that\'s ' +
-          'there keeps the spaces it\'s shared with (the user changes those in the Notes popup). description is one ' +
-          'optional line about it. To add to a note or change ' +
+          'there keeps the spaces it\'s shared with (the user changes those in the Notes popup); to ' +
+          'replace one that every space has, give scope "global". description is one ' +
+          'optional line about it; left out, a note that\'s there keeps its own. To add to a note or change ' +
           'part of it, use edit_note instead.',
         inputSchema: {
           type: 'object',
@@ -965,12 +1074,14 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
         },
         offered: () => true,
         run(input, { caller, host }) {
+          rereadAll()
           const before = notesFor(host, caller.id)
           const saved = saveNote(host, caller.id, input)
           host.refresh()
           const replaced = !!before.find((note) => note.key === saved.key)
           changedNote(host, caller.id, saved, replaced ? 'edited' : 'new')
-          return { saved: listedNote(saved), replaced }
+          const other = replaced ? undefined : before.find((note) => note.name.toLowerCase() === saved.name.toLowerCase())
+          return { saved: listedNote(saved), replaced, ...(other && { alsoNamed: `Another note has this name too, and wasn’t changed: ${other.path}` }) }
         },
       },
       {
@@ -995,6 +1106,7 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
         run(input, { caller, host }) {
           if (input.old === undefined && input.append === undefined) throw new Error('Give old and new, or append')
           if (input.old !== undefined && input.new === undefined) throw new Error('Give new: the text that replaces old')
+          rereadAll()
           const note = noteToDelete(notesFor(host, caller.id), input.name, input.scope)
           const body = editedBody(bodyOf(note), input)
           const saved = saveNote(host, caller.id, { name: note.name, description: note.description, body, scope: note.scope }, note, 'replace', true)
@@ -1017,6 +1129,7 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
         },
         offered: () => true,
         run({ name, scope }, { caller, host }) {
+          rereadAll()
           const note = noteToDelete(notesFor(host, caller.id), name, scope)
           removeNote(host, note)
           host.refresh()
@@ -1044,17 +1157,19 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
             const here = own ? notes.filter((note) => showsIn(note, own.id)) : notes
             const recent = sortNotes(here.length ? here : notes, 'edited')[0]
             if (recent) {
-              openNote(state, recent.key)
+              openNote(state, recent)
               state.quiet = true
             }
           }
-          const open = notes.find((note) => note.key === state.open)
+          const lost = state.open && !docOf(state) ? notes.find((note) => note.key === state.open) : undefined
+          if (lost) newEditor(state, lost)
+          const doc = docOf(state)
+          const open = state.open && doc ? noteIn(notes, doc) : undefined
           // A note deleted elsewhere closes.
           if (state.open && !open) {
             delete state.open
             delete state.doc
             delete state.describing
-            delete state.auto
           }
           return {
             type: 'split',
@@ -1077,9 +1192,15 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
           delete state.sharing
           if (state.open) state.quiet = true
         },
-        async onAction(action: ExtensionAction, chat, { host }) {
+        async onAction(sentAction: ExtensionAction, chat, { host }) {
           const state = stateOf(chat.id)
+          // What was done in an open note names its editor (write@<id>), whichever note is open by now.
+          const at = sentAction.name.indexOf('@')
+          const action: ExtensionAction = at < 0 ? sentAction : { ...sentAction, name: sentAction.name.slice(0, at) }
+          const from = at < 0 ? undefined : sentAction.name.slice(at + 1)
+          const doc = from === undefined ? undefined : docs.get(from)
           // The list holds every note; a new one goes to the chat's own space (for all spaces in Home).
+          rereadAll()
           const as = chat.id
           const own = ownOf(host, chat)
           const spaceNotes = !!own
@@ -1089,18 +1210,23 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
             if (!note) throw new Error('That note is gone')
             return note
           }
+          // The note an action was done in.
+          const actedOn = () => {
+            const note = doc && noteIn(notes, doc)
+            if (!note) throw new Error('That note is gone')
+            return note
+          }
           // Renames a note, its links to itself and every link to it following the new name; the open note stays open.
           const renameNote = (note: Note, fields: Record<string, unknown>) => {
             const name = oneLine(fields.name)
             const reach = reachOf(host, chat, note)
-            const body = relink(bodyOf(note), (target) => resolveLink(reach, target)?.key === note.key, name)
+            const before = bodyOf(note)
+            const body = relink(before, (target) => resolveLink(reach, target)?.key === note.key, name)
             const saved = saveNote(host, as, { ...fields, body, scope: note.scope }, note, 'refuse', true)
-            if (state.open === note.key) {
-              state.open = saved.key
-              delete state.auto
-              // The editor gets the relinked text as a new note's would.
-              if (body !== bodyOf(saved)) state.doc = saved.key
-            }
+            follow(note, saved)
+            for (const d of docs.values()) if (d.note.key === saved.key) delete d.auto
+            // The editor gets the relinked text as a new note's would.
+            if (state.open === saved.key && body !== before) newEditor(state, saved)
             if (saved.name !== note.name) {
               const changed = relinkEverywhere(host, note, saved.name, saved.key)
               if (changed) state.notice = { text: `Updated links in ${changed} ${changed === 1 ? 'note' : 'notes'}`, tone: 'muted' }
@@ -1112,13 +1238,13 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
           // Most actions leave the notice and the Undo line from before behind.
           if (!['write', ...LOOKING].includes(action.name)) delete state.notice
           if (![...LOOKING, ...EDITOR_SENT, 'undo'].includes(action.name)) delete state.deleted
-          if (NOTE_ACTIONS.includes(action.name)) delete state.quiet
+          if (NOTE_ACTIONS.includes(action.name) && (from === undefined || from === state.doc)) delete state.quiet
           switch (action.name) {
             case 'search':
               state.query = String(action.value ?? '')
               return
             case 'open':
-              openNote(state, noteOf(action.value).key)
+              openNote(state, noteOf(action.value))
               return
             // Enter in the search box: the best match opens, or a note named as typed is made, as a quick switcher does.
             case 'go': {
@@ -1129,12 +1255,12 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
               // The first row the list shows: the best match, or with filters alone, the first in the order picked.
               const best = (parsed.text ? matched : ordered(matched, noteOrder(host)))[0]
               if (best) {
-                openNote(state, best.key)
+                openNote(state, best)
                 return
               }
               if (query !== oneLine(parsed.text)) return
               const made = saveNote(host, as, { name: query, body: '', scope: spaceNotes ? 'space' : 'global' }, undefined, 'refuse', true)
-              openNote(state, made.key)
+              openNote(state, made)
               state.query = ''
               break
             }
@@ -1142,15 +1268,15 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
             case 'today': {
               const scope: NoteScope = spaceNotes ? 'space' : 'global'
               const day = dayName(now())
-              const found = notesFor(host, chat.id).find((n) => n.scope === scope && n.folder === DAILY_DIR && n.name === day)
+              const found = notesFor(host, chat.id).find((n) => n.scope === scope && sameFile(n.folder ?? '', DAILY_DIR) && n.name === day)
               if (found) {
-                openNote(state, found.key)
+                openNote(state, found)
                 return
               }
               const template = templatesIn(notesFor(host, chat.id)).find((t) => t.name.toLowerCase() === DAILY_TEMPLATE)
               const body = template ? fillTemplate(safeBody(template), day, now()) : `# ${day}\n\n`
               const made = saveNote(host, as, { name: day, body, scope, folder: DAILY_DIR }, undefined, 'refuse', true)
-              openNote(state, made.key)
+              openNote(state, made)
               state.query = ''
               break
             }
@@ -1160,7 +1286,7 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
               const scope: NoteScope = spaceNotes ? 'space' : 'global'
               const name = freeName(notes, scope, `${template.name} ${dayName(now())}`.slice(0, MAX_NAME))
               const made = saveNote(host, as, { name, body: fillTemplate(safeBody(template), name, now()), scope }, undefined, 'refuse', true)
-              openNote(state, made.key)
+              openNote(state, made)
               state.query = ''
               break
             }
@@ -1170,35 +1296,40 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
               const scope: NoteScope = (action.name === 'new' ? action.value : asked.scope) === 'global' || !spaceNotes ? 'global' : 'space'
               const name = action.name === 'create' ? oneLine(asked.name) : freeName(notes, scope, UNTITLED)
               const made = saveNote(host, as, { name, body: '', scope }, undefined, 'refuse', true)
-              openNote(state, made.key)
+              openNote(state, made)
               // An Untitled note takes its name from its first line.
-              if (action.name === 'new') state.auto = made.key
+              if (action.name === 'new') docOf(state)!.auto = true
               state.query = ''
               break
             }
             case 'write': {
-              const note = state.open ? notes.find((n) => n.key === state.open) : undefined
-              if (!note) return
               const text = String(action.value ?? '')
+              const note = doc && noteIn(notes, doc)
+              if (!doc || !note) {
+                saveOrphan(as, host, notes, doc, text, state)
+                break
+              }
               const onDisk = safeBody(note)
               // The file changed outside Kothar since the editor last had it, and the editor's text isn't that change:
               // the editor's text is saved, and the other one kept beside it as a note of its own, so neither is lost.
+              // The editor may have been shown the change and closed before the user picked one: the same then.
               const seen = known.get(note.path) ?? []
-              let conflict = false
-              if (onDisk !== text && seen.length && !seen.includes(onDisk)) {
-                keepCopy(as, host, notes, note, onDisk, state)
-                conflict = true
-              }
+              const unseen = seen.length > 0 && !seen.includes(onDisk)
+              const unpicked = doc.before !== undefined && doc.shown === onDisk && typedOver(doc.before, onDisk, text)
+              const conflict = onDisk !== text && !!onDisk.trim() && (unseen || unpicked)
+              if (conflict) keepCopy(as, host, notes, note, onDisk, state)
               let saved = saveNote(host, as, { name: note.name, description: note.description, body: text, scope: note.scope }, note, 'refuse', true)
+              follow(note, saved)
+              sent(doc, text)
               know(saved.path, text)
-              if (state.auto === note.key) {
+              if (doc.auto) {
                 const title = titleFrom(text)
                 if (title && title !== note.name) {
                   try {
-                    saved = saveNote(host, as, { name: title, description: note.description, body: text, scope: note.scope }, saved, 'refuse', true)
-                    know(saved.path, text)
-                    state.open = saved.key
-                    state.auto = saved.key
+                    const named = saveNote(host, as, { name: title, description: note.description, body: text, scope: note.scope }, saved, 'refuse', true)
+                    follow(saved, named)
+                    know(named.path, text)
+                    saved = named
                   } catch {
                     // Another note has that name: it keeps the one it has until the line names a free one.
                   }
@@ -1211,10 +1342,11 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
             // "Keep mine" in the editor over a version changed elsewhere: that version is kept as a note of its own
             // first; the editor's text follows as a write.
             case 'keep': {
-              const note = state.open ? notes.find((n) => n.key === state.open) : undefined
+              const note = doc && noteIn(notes, doc)
               const theirs = String(action.value ?? '')
-              if (!note || !theirs.trim()) return
+              if (!doc || !note || !theirs.trim()) return
               keepCopy(as, host, notes, note, theirs, state)
+              delete doc.before
               break
             }
             case 'jump': {
@@ -1223,11 +1355,11 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
               state.jump = { key: `${now()}:${line}`, line }
               return
             }
-            // A picture pasted or dropped into the editor: saved beside the open note, in attachments/.
+            // A picture pasted or dropped into the editor: saved beside its note, in attachments/.
             case 'picture': {
-              const note = state.open ? notes.find((n) => n.key === state.open) : undefined
+              const note = doc && noteIn(notes, doc)
               const { path, data } = (action.value ?? {}) as { path?: unknown; data?: unknown }
-              if (!note) throw new Error('No note is open to save the picture with')
+              if (!note) throw new Error('The note this picture was pasted in is gone')
               if (typeof path !== 'string' || !PASTED_PICTURE.test(path)) throw new Error('A pasted picture goes in attachments/, named by letters, digits and dashes')
               if (typeof data !== 'string' || data.length > MAX_PICTURE_BASE64) throw new Error('That picture is too big (10 MB at most)')
               const file = join(dirname(note.path), ...path.split('/'))
@@ -1243,14 +1375,15 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
             }
             // One click on a mention of the open note in another note: its first mention becomes a [[link]].
             case 'link-mention': {
-              const open = noteOf(state.open)
+              const open = actedOn()
               const other = noteOf(action.value)
               const text = readFileSync(other.path, 'utf8')
-              const head = /^---\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/.exec(text)?.[0] ?? ''
+              const head = frontMatterOf(text)
               const body = text.slice(head.length)
               const linked = linkMention(body, open.name)
               if (linked === body) return
               writeFileSync(other.path, head + linked)
+              rereadAll()
               state.notice = { text: `Linked “${other.name}” to “${open.name}”`, tone: 'muted' }
               break
             }
@@ -1269,8 +1402,7 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
             // A switch in the open note's Shared with list. All spaces off leaves the space the popup is in (none in
             // Home); a space switched off while All spaces is on leaves every other space.
             case 'share': {
-              const note = notes.find((n) => n.key === state.sharing)
-              if (!note) throw new Error('That note is gone')
+              const note = actedOn()
               const here = own?.id
               const spaces = spacesOf(host).map((space) => space.id)
               let next: NoteSpaces
@@ -1324,13 +1456,13 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
             case 'link': {
               const target = oneLine(action.value)
               if (!target) return
-              const found = resolveLink(reachOf(host, chat, notes.find((n) => n.key === state.open)), target)
+              const found = resolveLink(reachOf(host, chat, doc && noteIn(notes, doc)), target)
               if (found) {
-                openNote(state, found.key)
+                openNote(state, found)
                 return
               }
               const made = saveNote(host, as, { name: target, body: '' }, undefined, 'refuse', true)
-              openNote(state, made.key)
+              openNote(state, made)
               break
             }
             case 'cancel':
@@ -1338,7 +1470,7 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
               return
             case 'described': {
               const { description } = (action.value ?? {}) as Record<string, unknown>
-              const note = noteOf(state.open)
+              const note = actedOn()
               try {
                 renameNote(note, { name: note.name, description })
                 delete state.describing
@@ -1351,7 +1483,7 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
             }
             // The open note renamed in place from its heading: its description kept. A clash shows under the heading.
             case RENAME_OPEN: {
-              const note = noteOf(state.open)
+              const note = actedOn()
               const name = oneLine(action.value)
               if (!name || name === note.name) return
               try {
@@ -1376,7 +1508,7 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
             }
             case 'delete': {
               const note = noteOf(action.value)
-              const linkedFrom = backlinksOf(reachOf(host, chat, note), note, safeBody).map((n) => n.name)
+              const linkedFrom = backlinksOf(reachOf(host, chat, note), note).map((n) => n.name)
               state.deleted = { name: note.name, scope: note.scope, file: note.file, text: readFileSync(note.path, 'utf8'), linkedFrom }
               removeNote(host, note)
               if (state.open === action.value) {
@@ -1390,16 +1522,13 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
               const gone = state.deleted
               if (!gone) return
               delete state.deleted
-              // Another note took its file meanwhile: it comes back under a free name. Its front matter brings back the
+              // Another note took its file meanwhile: it comes back in a free one beside it. Its front matter brings back the
               // spaces it showed in.
-              let file = gone.file
-              if (host.storage.read(file) !== undefined) {
-                const free = freeName(allNotes(host), gone.scope, gone.name)
-                file = `${slugOf(free)}.md`
-              }
+              const file = host.storage.read(gone.file) === undefined ? gone.file : freeFile(host, notes, gone.file)
               host.storage.write(file, gone.text)
+              rereadAll()
               const back = allNotes(host).find((n) => n.file === file)
-              if (back) openNote(state, back.key)
+              if (back) openNote(state, back)
               break
             }
             case 'importing':
@@ -1429,7 +1558,8 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
                 const parts = [`${result.notes} ${result.notes === 1 ? 'note' : 'notes'}`]
                 if (result.attachments) parts.push(`${result.attachments} ${result.attachments === 1 ? 'picture or file' : 'pictures and files'}`)
                 const skipped = result.skipped ? `; ${result.skipped} already here` : ''
-                state.notice = { text: `Imported ${parts.join(' and ')}${skipped}`, tone: 'muted' }
+                const left = leftOutLine(result.left, 'imported')
+                state.notice = { text: `Imported ${parts.join(' and ')}${skipped}${left ? `. ${left}` : ''}`, tone: left ? 'warning' : 'muted' }
               } catch (error) {
                 state.notice = { text: errorText(error), tone: 'error' }
               }

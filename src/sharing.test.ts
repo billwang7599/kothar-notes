@@ -1,8 +1,10 @@
-import { cpSync, existsSync, readFileSync, readdirSync } from 'node:fs'
+import { cpSync, existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
 import { until } from '@kothar/core/test-wait'
-import { parseNote } from './index.ts'
+import { notesIn, parseNote } from './index.ts'
+import { unshareSpace } from './store.ts'
+import { folder } from './test-folder.ts'
 import { buttonsIn, editorIn, rowsOf, startNotes } from './test-popup.ts'
 
 // One folder holds every note; a note's spaces line says where it shows.
@@ -69,11 +71,18 @@ it('leaves a deleted space’s notes unshared, and takes it out of the notes it 
   await panel()
   await act('create', { name: 'Mine', scope: 'space' })
   const both = join(notesDir, 'both.md')
-  const { writeFileSync } = await import('node:fs')
   writeFileSync(both, `---\nname: Both\nspaces: [${chatId}, ${other}]\n---\n\nx\n`)
   handle({ type: 'chat.delete', chatId })
   await until(() => readFileSync(join(notesDir, 'mine.md'), 'utf8').includes('spaces: []'))
   expect(readFileSync(both, 'utf8')).toContain(`spaces: [${other}]`)
+})
+
+it('sees a note written elsewhere just before a space is deleted', () => {
+  const t = folder({ 'plan.md': 'mine\n' })
+  notesIn(t.dir)
+  writeFileSync(join(t.dir, 'late.md'), '---\nname: Late\nspaces: [a, b]\n---\n\nx\n')
+  expect(unshareSpace(t.host, 'a')).toBe(1)
+  expect(readFileSync(join(t.dir, 'late.md'), 'utf8')).toContain('spaces: [b]')
 })
 
 it('shares a note from its Shared with list, in place of its text, and lists an unshared one as Not shared', async () => {

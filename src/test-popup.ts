@@ -26,6 +26,18 @@ const idle: Adapter = {
   },
 }
 
+// What's done in an open note is sent under a name that says which editor it was done in: write@<id>.
+const IN_A_NOTE = ['write', 'keep', 'picture', 'rename-open', 'described', 'share', 'link', 'link-mention']
+/** An action as the window sends it: one done in a note, naming the editor the last view with a note drew. */
+export function asSent<T extends { name: string; value?: unknown }>(views: (ExtensionView | undefined)[], action: T): T {
+  if (!IN_A_NOTE.includes(action.name)) return action
+  for (const view of views.toReversed()) {
+    const editor = /"write@([^"]+)"/.exec(JSON.stringify(view ?? null))?.[1] ?? /"share@([^"]+)"/.exec(JSON.stringify(view ?? null))?.[1]
+    if (editor) return { ...action, name: `${action.name}@${editor}` }
+  }
+  return action
+}
+
 /** A core with only Notes and one space, "Shop": helpers to write notes, draw the popup, and act in it. */
 export async function startNotes(options: { now?: () => number } = {}) {
   const garage = realpathSync(mkdtempSync(join(tmpdir(), 'kothar-notes-pr-')))
@@ -58,7 +70,7 @@ export async function startNotes(options: { now?: () => number } = {}) {
     const where = { chatId, extension: 'notes', panel: 'notes' }
     handle(
       request?.action
-        ? ({ type: 'extension.panel.action', ...where, action: request.action } as ClientMessage)
+        ? ({ type: 'extension.panel.action', ...where, action: asSent(shown().map((m) => (m.type === 'extension.panel' ? m.view : undefined)), request.action) } as ClientMessage)
         : ({ type: 'extension.panel.get', ...where, ...(request?.opened && { opened: true }) } as ClientMessage),
     )
     await until(() => shown().length > seen, { tries: 600 })
@@ -83,7 +95,9 @@ export async function startNotes(options: { now?: () => number } = {}) {
     handle({ type: 'chat.create', name })
     return core.chats().findLast((c) => c.name === name)!.id
   }
-  return { garage, chatId, global, space, panel, act, tool, handle, create, notesDir: join(garage, 'extensions', 'notes') }
+  // Every view of the popup sent so far; undefined for one that couldn't be drawn.
+  const views = () => shown().map((m) => (m.type === 'extension.panel' ? m.view : undefined))
+  return { garage, chatId, global, space, panel, act, tool, handle, create, views, notesDir: join(garage, 'extensions', 'notes') }
 }
 
 /** Every node in a view, the view first. */

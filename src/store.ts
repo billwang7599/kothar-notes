@@ -32,6 +32,9 @@ export type Note = {
   // When the file was last changed and made (epoch ms; made falls back to changed where the disk doesn't keep it).
   edited?: number
   created?: number
+  size?: number
+  // The file's own number on the disk, which stays when it's moved or renamed.
+  id?: number
 }
 
 export const NOTES_DIR = 'notes'
@@ -40,18 +43,28 @@ export const MAX_DESCRIPTION = 200
 // How deep sub-folders are read, and how many files at most, so a huge folder dropped in can't stall the popup.
 const MAX_DEPTH = 6
 const MAX_FILES = 5000
+// How many of the files and folders past those are looked at, to say how many notes are left out.
+const MAX_COUNTED = 20_000
 // Folders never read as notes: Obsidian's settings and trash, and anything hidden.
 const SKIPPED_DIRS = new Set(['.obsidian', '.trash', 'node_modules'])
 // What an import copies besides notes: pictures and PDFs a note may show or link.
 const ATTACHMENT = /\.(png|jpe?g|gif|webp|svg|avif|bmp|pdf)$/i
 
-export const slugOf = (name: string) =>
-  name
+/** A name as its file has it: letters and digits of any script, dashes between. Latin letters lose their accents. */
+export const slugOf = (name: string) => {
+  // Most names are plain ASCII, and every link in every note is read this way.
+  if (!/[^\x00-\x7f]/.test(name)) return name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, MAX_SLUG)
+  const plain = name
     .toLowerCase()
     .normalize('NFKD')
-    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/(\p{Script=Latin})\p{M}+/gu, '$1')
+    .normalize('NFC')
+    .replace(/[^\p{L}\p{N}\p{M}]+/gu, '-')
     .replace(/^-+|-+$/g, '')
-    .slice(0, 60)
+  return [...plain].slice(0, MAX_SLUG).join('')
+}
+// In letters, whatever the script: the longest take four bytes each, and a disk's file names end at 255.
+const MAX_SLUG = 60
 
 export const oneLine = (text: unknown) => String(text ?? '').replace(/\s+/g, ' ').trim()
 
@@ -67,6 +80,9 @@ export type ParsedNote = {
   pinned?: boolean
   // Left out: every space (no spaces line, or `spaces: all`).
   spaces?: string[]
+  // A name or description written over several lines, as it was: saved back like that until it's changed.
+  nameLines?: string[]
+  descriptionLines?: string[]
   // What the file had, so saving it changes no more than it must: no front matter at all, no name or description
   // line, no blank line after the front matter.
   frontMatter?: false
@@ -89,26 +105,35 @@ export function nameFromFile(file: string, body: string): string {
 export function parseNote(text: string, file: string): ParsedNote {
   const match = /^---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(text)
   if (!match) return { name: nameFromFile(file, text), description: '', body: text, frontMatter: false }
-  const fields: Record<string, string> = {}
+  // Each key with its line and the lines under it: one that starts with a space or "- " (a YAML list or block), or is
+  // blank or no key at all, continues the key above it. A # comment stands alone.
+  const entries: { key: string; value: string; lines: string[] }[] = []
   const extra: string[] = []
-  // The spaces line's "- id" items, when it's written as a YAML block list.
-  const listed: string[] = []
-  // A line that starts with a space or "- " continues the key above it (a YAML list or block); it goes where its key
-  // went.
-  let keep = true
-  let key = ''
   for (const line of match[1]!.split(/\r?\n/)) {
     const colon = line.indexOf(':')
-    if (/^\s|^-\s/.test(line) || colon <= 0) {
-      if (keep) extra.push(line)
-      else if (key === 'spaces' && /^\s*-\s+\S/.test(line)) listed.push(line.replace(/^\s*-\s+/, ''))
-      continue
-    }
-    key = line.slice(0, colon).trim().toLowerCase()
-    keep = !['name', 'description', 'pinned', 'spaces'].includes(key)
-    if (keep) extra.push(line)
-    else fields[key] = line.slice(colon + 1).trim()
+    if (line.startsWith('#')) entries.push({ key: '#', value: '', lines: [line] })
+    else if (!/^\s|^-\s/.test(line) && colon > 0) entries.push({ key: line.slice(0, colon).trim().toLowerCase(), value: line.slice(colon + 1).trim(), lines: [line] })
+    else if (entries.length) entries.at(-1)!.lines.push(line)
+    else extra.push(line)
   }
+  const fields: { name?: string; description?: string; spaces?: string } = {}
+  const kept: Pick<ParsedNote, 'nameLines' | 'descriptionLines'> = {}
+  // The spaces line's "- id" items, when it's written as a YAML block list.
+  let listed: string[] = []
+  let pinned = false
+  for (const { key, value, lines } of entries) {
+    if (key === 'name' || key === 'description') {
+      // Read twice, the last one counts, as in YAML.
+      fields[key] = lines.length > 1 ? blockText(value, lines.slice(1)) : value
+      kept[`${key}Lines`] = lines.length > 1 ? lines : undefined
+    } else if (key === 'spaces') {
+      fields.spaces = value
+      listed = lines.slice(1).flatMap((line) => (/^\s*-\s+\S/.test(line) ? [line.replace(/^\s*-\s+/, '')] : []))
+    } else if (key === 'pinned' && lines.length === 1 && ['true', 'false', ''].includes(value)) pinned = value === 'true'
+    else extra.push(...lines)
+  }
+  if (!kept.nameLines) delete kept.nameLines
+  if (!kept.descriptionLines) delete kept.descriptionLines
   const spaces = fields.spaces === undefined ? undefined : spacesOf(fields.spaces, listed)
   const rest = text.slice(match[0].length)
   const gap = /^\r?\n/.exec(rest)
@@ -118,13 +143,20 @@ export function parseNote(text: string, file: string): ParsedNote {
     description: fields.description ?? '',
     body,
     ...(extra.length && { extra }),
-    ...(fields.pinned === 'true' && { pinned: true }),
+    ...(pinned && { pinned }),
+    ...kept,
     ...(spaces && { spaces }),
     ...(fields.name === undefined && { noName: true }),
     ...(fields.description === undefined && { noDescription: true }),
     ...(!gap && rest && { tight: true }),
   }
 }
+
+// A value written over several lines, as one: YAML's block text (after | or >) or a plain one carried on below its key.
+const blockText = (first: string, below: string[]) => oneLine([first.replace(/^[|>][+\-\d]*(?=\s|$)/, ''), ...below.filter((line) => /^\s/.test(line))].join(' '))
+
+/** A file's front matter as it is, with its marks, or nothing. */
+export const frontMatterOf = (text: string) => /^---\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/.exec(text)?.[0] ?? ''
 
 // A spaces line's value: all, or a list of space ids ([a, b], a bare id, or a block list below it). Empty: none.
 function spacesOf(value: string, listed: string[]): string[] | undefined {
@@ -136,6 +168,9 @@ function spacesOf(value: string, listed: string[]): string[] | undefined {
 
 export type NoteShape = {
   extra?: string[]
+  // The name's or the description's own lines, in place of one made from it.
+  nameLines?: string[]
+  descriptionLines?: string[]
   pinned?: boolean
   // Which spaces it shows in: every one (the default) writes no line.
   spaces?: NoteSpaces
@@ -152,8 +187,8 @@ export type NoteShape = {
 export function noteText(name: string, description: string, body: string, exact = false, shape: NoteShape = {}) {
   const text = exact ? body : body.replace(/^\n+/, '').replace(/\s*$/, '\n')
   const lines = [
-    ...(shape.noName ? [] : [`name: ${oneLine(name)}`]),
-    ...(shape.noDescription && !oneLine(description) ? [] : [`description: ${oneLine(description)}`]),
+    ...(shape.nameLines ?? (shape.noName ? [] : [`name: ${oneLine(name)}`])),
+    ...(shape.descriptionLines ?? (shape.noDescription && !oneLine(description) ? [] : [`description: ${oneLine(description)}`])),
     ...(shape.pinned ? ['pinned: true'] : []),
     ...(shape.spaces && shape.spaces !== 'all' ? [`spaces: [${shape.spaces.join(', ')}]`] : []),
     ...(shape.extra ?? []),
@@ -161,6 +196,10 @@ export function noteText(name: string, description: string, body: string, exact 
   if (!lines.length) return text
   return `---\n${lines.join('\n')}\n---\n${shape.tight ? '' : '\n'}${text}`
 }
+
+// How a note's file is laid out, to keep when it's saved again.
+const shapeOf = ({ frontMatter, extra, nameLines, descriptionLines, noName, noDescription, tight }: ParsedNote): NoteShape =>
+  frontMatter === false ? { noName: true, noDescription: true } : { extra, nameLines, descriptionLines, noName, noDescription, tight }
 
 // A chat and every chat above it, top first. A note's space is the top: workers share their space's notes.
 export function chainOf(host: ExtensionHost, chatId: string): ChatDetail[] {
@@ -182,9 +221,22 @@ export const showsIn = (note: { spaces: NoteSpaces }, spaceId: string | undefine
 
 const scopeOf = (spaces: NoteSpaces): NoteScope => (spaces === 'all' ? 'global' : 'space')
 
+/** Notes that aren't read: past the first MAX_FILES, or in folders too deep. more: there are more still, not counted. */
+export type LeftOut = { over: number; deep: number; more?: true }
+
 /** Every note file under dir, as paths relative to it with / between folders, sub-folders included. */
-export function filesIn(dir: string): string[] {
+export const filesIn = (dir: string): string[] => look(dir).files
+
+function look(dir: string): { files: string[]; left: LeftOut } {
   const found: string[] = []
+  const left: LeftOut = { over: 0, deep: 0 }
+  let counted = 0
+  // Counts one more thing left out, until it's been enough.
+  const enough = () => {
+    if (++counted <= MAX_COUNTED) return false
+    left.more = true
+    return true
+  }
   const walk = (at: string, prefix: string, depth: number) => {
     let entries
     try {
@@ -194,18 +246,28 @@ export function filesIn(dir: string): string[] {
     }
     // A folder's own notes come before its sub-folders', so a big sub-folder can't push them past MAX_FILES.
     for (const entry of entries) {
-      if (found.length >= MAX_FILES) return
-      if (!entry.name.startsWith('.') && entry.isFile() && /\.md$/i.test(entry.name)) found.push(prefix + entry.name)
+      if (entry.name.startsWith('.') || !entry.isFile() || !/\.md$/i.test(entry.name)) continue
+      if (depth <= MAX_DEPTH && found.length < MAX_FILES) found.push(prefix + entry.name)
+      else if (enough()) return
+      else left[depth > MAX_DEPTH ? 'deep' : 'over']++
     }
     for (const entry of entries) {
-      if (found.length >= MAX_FILES) return
-      if (!entry.name.startsWith('.') && entry.isDirectory() && depth < MAX_DEPTH && !SKIPPED_DIRS.has(entry.name)) {
-        walk(join(at, entry.name), `${prefix}${entry.name}/`, depth + 1)
-      }
+      if (entry.name.startsWith('.') || !entry.isDirectory() || SKIPPED_DIRS.has(entry.name)) continue
+      if ((depth >= MAX_DEPTH || found.length >= MAX_FILES) && enough()) return
+      walk(join(at, entry.name), `${prefix}${entry.name}/`, depth + 1)
     }
   }
   if (existsSync(dir)) walk(dir, '', 0)
-  return found
+  return { files: found, left }
+}
+
+/** Why some notes aren't there, as a line to show, or nothing when they all are. */
+export function leftOutLine({ over, deep, more }: LeftOut, done: 'shown' | 'imported'): string | undefined {
+  const count = over + deep
+  if (!count) return undefined
+  const why = [over && `past the first ${MAX_FILES.toLocaleString('en-US')}`, deep && `more than ${MAX_DEPTH} folders deep`].filter(Boolean).join(' or ')
+  const not = done === 'shown' ? ['isn’t', 'aren’t'] : ['wasn’t', 'weren’t']
+  return `${more ? 'More than ' : ''}${count.toLocaleString('en-US')} ${count === 1 ? `note ${not[0]}` : `notes ${not[1]}`} ${done}: ${count === 1 ? 'it’s' : 'they’re'} ${why}`
 }
 
 // Each note file read lately, by path, with the stat it was read at: a file whose stat hasn't changed isn't read or
@@ -224,34 +286,81 @@ export function parsedAt(path: string, file: string, stat = statSync(path)): Par
   return parsed
 }
 
-/** Every note in a notes folder, each with the spaces it shows in. */
-export function notesIn(dir: string): Note[] {
-  return filesIn(dir).flatMap((file) => {
-    const path = join(dir, ...file.split('/'))
-    try {
-      const stat = statSync(path)
-      const { name, description, pinned, spaces = 'all' } = parsedAt(path, file, stat)
-      const folder = folderOf(file)
-      return [
-        {
-          key: `global:${file}`,
-          name,
-          description,
-          scope: scopeOf(spaces),
-          spaces,
-          file,
-          path,
-          ...(folder && { folder }),
-          ...(pinned && { pinned }),
-          edited: stat.mtimeMs,
-          created: stat.birthtimeMs > 0 ? stat.birthtimeMs : stat.mtimeMs,
-        },
-      ]
-    } catch {
-      return []
+// Each listed note's parsed file as it was then, so going through every note's text doesn't look at the disk again.
+const parsedOf = new WeakMap<Note, ParsedNote>()
+
+// The note in a file, or nothing if it can't be read.
+function noteAt(dir: string, file: string): Note | undefined {
+  const path = join(dir, ...file.split('/'))
+  try {
+    const stat = statSync(path)
+    const parsed = parsedAt(path, file, stat)
+    const { name, description, pinned, spaces = 'all' } = parsed
+    const folder = folderOf(file)
+    const note: Note = {
+      key: `global:${file}`,
+      name,
+      description,
+      scope: scopeOf(spaces),
+      spaces,
+      file,
+      path,
+      ...(folder && { folder }),
+      ...(pinned && { pinned }),
+      edited: stat.mtimeMs,
+      created: stat.birthtimeMs > 0 ? stat.birthtimeMs : stat.mtimeMs,
+      size: stat.size,
+      id: stat.ino,
     }
-  })
+    parsedOf.set(note, parsed)
+    return note
+  } catch {
+    return undefined
+  }
 }
+
+// The folder as last read, kept until the work at hand is over (the next turn of the event loop): an action and the
+// drawing after it read thousands of files' details once, not once per question. What Notes itself writes meanwhile is
+// taken in by reread (one file) or rereadAll.
+let read: { dir: string; notes: Map<string, Note>; left: LeftOut } | undefined
+
+function folderAt(dir: string) {
+  if (read?.dir === dir) return read
+  const notes = new Map<string, Note>()
+  const { files, left } = look(dir)
+  for (const file of files) {
+    const note = noteAt(dir, file)
+    if (note) notes.set(file, note)
+  }
+  if (!read) setImmediate(rereadAll).unref()
+  read = { dir, notes, left }
+  return read
+}
+
+/** Call after writing, moving or removing note files, and before an action that changes some. */
+export function rereadAll() {
+  read = undefined
+}
+
+function reread(dir: string, file: string) {
+  if (read?.dir !== dir) return
+  const note = noteAt(dir, file)
+  if (note) read.notes.set(file, note)
+  else read.notes.delete(file)
+}
+
+/** Every note in a notes folder, each with the spaces it shows in. */
+export const notesIn = (dir: string): Note[] => [...folderAt(dir).notes.values()]
+
+/** How many notes in a notes folder notesIn leaves out. */
+export const leftOutOf = (dir: string): LeftOut => folderAt(dir).left
+
+/** What tells whether anything in a notes folder changed: every file's name, size and time. */
+export const signatureOf = (dir: string) =>
+  notesIn(dir)
+    .map((note) => `${note.file}:${note.size}:${note.edited}`)
+    .sort()
+    .join('\n')
 
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
 // By name, numbers in order (Note 2 before Note 10).
@@ -297,6 +406,7 @@ export function migrateSpaceNotes(host: ExtensionHost): number {
   for (const { chatId, storage } of host.everyChatStorage()) {
     const from = join(storage.dir, NOTES_DIR)
     if (!existsSync(from)) continue
+    rereadAll()
     try {
       moved += moveIntoPool(from, globalDir(host), chatId)
       renameSync(from, freeDir(join(storage.dir, LEGACY_BACKUP)))
@@ -366,7 +476,7 @@ function moveIntoPool(from: string, pool: string, spaceId: string): number {
       body = body.split(`(${picture})`).join(`(${next})`).split(`(<${picture}>)`).join(`(<${next}>)`).split(`(${encodeURI(picture)})`).join(`(${encodeURI(next)})`)
     }
     const text = (at: string) => {
-      const kept = parsed.frontMatter === false ? { noName: true, noDescription: true } : { extra: parsed.extra, noName: parsed.noName, noDescription: parsed.noDescription, tight: parsed.tight }
+      const kept = shapeOf(parsed)
       // A note named by its file keeps its name when the file takes another one.
       const sameFile = relative(pool, at).split(sep).join('/') === file
       const shape: NoteShape = { ...kept, pinned: parsed.pinned, spaces: [spaceId], noName: kept.noName && sameFile }
@@ -381,14 +491,16 @@ function moveIntoPool(from: string, pool: string, spaceId: string): number {
 /** Rewrites a note's spaces line, leaving the rest of the file as it was. */
 export function setSpaces(note: Note, spaces: NoteSpaces) {
   const parsed = parseNote(readFileSync(note.path, 'utf8'), note.file)
-  const kept = parsed.frontMatter === false ? { noName: true, noDescription: true } : { extra: parsed.extra, noName: parsed.noName, noDescription: parsed.noDescription, tight: parsed.tight }
-  writeFileSync(note.path, noteText(parsed.name, parsed.description, parsed.body, true, { ...kept, pinned: parsed.pinned, spaces }))
+  writeFileSync(note.path, noteText(parsed.name, parsed.description, parsed.body, true, { ...shapeOf(parsed), pinned: parsed.pinned, spaces }))
+  rereadAll()
 }
 
 /** A space that was deleted: every note shared with it no longer is. A note it was the only space of is left shared
  * with none, for Home and the Not shared folder. Returns how many notes changed. */
 export function unshareSpace(host: ExtensionHost, spaceId: string): number {
   let changed = 0
+  // It happens once, so it looks at the folder as it is now.
+  rereadAll()
   for (const note of notesIn(globalDir(host))) {
     if (note.spaces === 'all' || !note.spaces.includes(spaceId)) continue
     try {
@@ -401,10 +513,18 @@ export function unshareSpace(host: ExtensionHost, spaceId: string): number {
   return changed
 }
 
+// Whether two file names are one file on a Mac's disk, which tells apart neither capitals nor how an accent is written.
+// Kothar keeps such names apart everywhere, so a notes folder means the same on every computer.
+const plainFile = (file: string) => file.normalize('NFC').toLowerCase()
+export const sameFile = (a: string, b: string) => plainFile(a) === plainFile(b)
+
 // Every space that keeps notes, for a change to global notes that reaches them all.
 export const spacesWithNotes = (host: ExtensionHost) => host.chats().filter((chat) => chat.parentId === undefined && hasSpaceNotes(chat))
 
 export const bodyOf = (note: Note) => parsedAt(note.path, note.file).body
+
+/** A listed note's text as it was when the list was read. */
+export const textOf = (note: Note) => parsedOf.get(note)?.body ?? safeBody(note)
 
 // A note's body, or nothing if it went meanwhile.
 export const safeBody = (note: Note) => {
@@ -425,13 +545,14 @@ export function find(notes: Note[], name: unknown) {
 }
 
 // Saves a note. replacing: the note being edited, removed if its file changed. scope (or spaces) says where a new note
-// shows: 'space' in the chat's space alone, 'global' in every space; a note being replaced keeps the spaces it has. A
+// shows: 'space' in the chat's space alone, 'global' in every space; a note being replaced keeps the spaces it has, and its
+// description when none is given. A
 // note keeps its file (and folder) while its name stays; a new name makes a new file from the name, in the same folder.
 // Another note the chat reaches, with the same reach, already in the file the name makes is never overwritten: it's
 // refused when that note has another name (names that differ only in punctuation, such as "C++ tests" and "C tests",
 // share a file), and when it has the same name unless sameName is 'replace' (write_note's rule; the popup asks for a
 // new name instead). Any other note in that file (one this chat doesn't reach, or one for all spaces beside a space
-// note) leaves the new one a free file: plan-2.md. exact: keep the body byte for byte (the editor). The replaced file's
+// note) leaves the new one a free file: plan-2.md. Files that differ only in capitals count as one (sameFile). exact: keep the body byte for byte (the editor). The replaced file's
 // front matter that Kothar doesn't use is kept; pinned changes the pin.
 export function saveNote(
   host: ExtensionHost,
@@ -443,27 +564,30 @@ export function saveNote(
 ): Note {
   const name = oneLine(input.name)
   if (!name) throw new Error('A note needs a name')
-  if (name.length > MAX_NAME) throw new Error(`A note's name is at most ${MAX_NAME} characters`)
-  const description = oneLine(input.description)
-  if (description.length > MAX_DESCRIPTION) throw new Error(`A note's description is one line of at most ${MAX_DESCRIPTION} characters`)
+  // A note from elsewhere may have a longer name or description, or a name of signs alone: it can still be saved as it is.
+  if (name.length > MAX_NAME && name !== replacing?.name) throw new Error(`A note's name is at most ${MAX_NAME} characters`)
   const slug = slugOf(name)
-  if (!slug) throw new Error('A note\'s name needs a letter or digit')
+  if (!slug && name !== replacing?.name) throw new Error('A note\'s name needs a letter or digit')
   const space = chainOf(host, chatId)[0]
   if (!space) throw new Error(`Unknown chat "${chatId}"`)
   const asked: NoteScope = input.scope === 'global' || input.scope === 'all' ? 'global' : input.scope === 'space' ? 'space' : hasSpaceNotes(space) ? 'space' : 'global'
-  const scope: NoteScope = input.spaces ? scopeOf(input.spaces) : replacing ? replacing.scope : asked
-  if (!input.spaces && !replacing && scope === 'space' && !hasSpaceNotes(space)) {
+  const notes = notesFor(host, chatId)
+  // write_note naming a note that's already there replaces that one, in its own file.
+  const target = replacing ?? (sameName === 'replace' ? namesake(notes, name, asked, input.scope !== undefined) : undefined)
+  // Left out, the note being replaced keeps the one it has.
+  const description = oneLine(input.description ?? target?.description)
+  if (description.length > MAX_DESCRIPTION && description !== oneLine(target?.description)) throw new Error(`A note's description is one line of at most ${MAX_DESCRIPTION} characters`)
+  const scope: NoteScope = input.spaces ? scopeOf(input.spaces) : target ? target.scope : asked
+  if (!input.spaces && !target && scope === 'space' && !hasSpaceNotes(space)) {
     throw new Error(`${space.name} has no space of its own; save the note for all spaces`)
   }
-  const notes = notesFor(host, chatId)
   const pool = notesIn(globalDir(host))
-  // write_note naming a note that's already there replaces that one, in its own file.
-  const target = replacing ?? (sameName === 'replace' ? notes.find((n) => n.scope === scope && n.name.toLowerCase() === name.toLowerCase()) : undefined)
   const spaces: NoteSpaces = input.spaces ?? target?.spaces ?? (scope === 'global' ? 'all' : [space.id])
-  const keepsFile = !!target && target.name === name
-  const folder = target ? (target.folder ?? '') : folderName(input.folder)
+  const keepsFile = !!target && (target.name === name || !replacing)
+  const folder = target ? (target.folder ?? '') : asSpelled(pool, folderName(input.folder))
   let file = keepsFile ? target!.file : `${folder ? `${folder}/` : ''}${slug}.md`
-  const existing = pool.find((note) => note.key === `global:${file}`)
+  // The note already in that file: the one written just so, else one the disk may not tell from it.
+  const existing = pool.find((note) => note.file === file) ?? pool.find((note) => note.key !== target?.key && sameFile(note.file, file))
   if (existing && existing.key !== target?.key) {
     const reached = notes.some((note) => note.key === existing.key) && existing.scope === scope
     if (reached) {
@@ -471,31 +595,66 @@ export function saveNote(
       if (existing.name.toLowerCase() !== name.toLowerCase()) {
         throw new Error(`"${name}" would share the file ${file} with the note "${existing.name}" ${where}: pick another name`)
       }
-      if (sameName === 'refuse') throw new Error(`A note named "${existing.name}" already exists ${where}: pick another name`)
-    } else file = freeFile(pool, file)
+      throw new Error(`A note named "${existing.name}" already exists ${where}: pick another name`)
+    }
+    file = freeFile(host, pool, file)
+  } else if (!existing && !(target && sameFile(target.file, file)) && onDisk(host, file)) {
+    // A file the list leaves out (it holds thousands, or lies deep) is somebody's too.
+    file = freeFile(host, pool, file)
   }
   const key = `global:${file}`
-  const before = target ? readShape(target) : undefined
+  const was = target && readNote(target)
+  const before = was && shapeOf(was)
   const shape: NoteShape = {
     ...before,
+    // Written over several lines: kept so while it says the same.
+    nameLines: was?.name === name ? before?.nameLines : undefined,
+    descriptionLines: was?.description === description ? before?.descriptionLines : undefined,
     spaces,
     pinned: input.pinned ?? target?.pinned ?? false,
     // The name line stays left out only while the file (or its heading) still names the note.
     noName: !!before?.noName && (baseOf(file) === name || (keepsFile && target!.name === name)),
   }
   const text = noteText(name, description, String(input.body ?? ''), exact, shape)
-  host.storage.write(file, text)
-  if (replacing && replacing.key !== key) removeNote(host, replacing)
-  const saved = notesIn(globalDir(host)).find((note) => note.key === key)
+  if (replacing && replacing.file !== file && sameFile(replacing.file, file)) {
+    // Only its capitals change. To the disk that may be the same file, so it's renamed: writing the new one and removing
+    // the old would remove the note.
+    host.storage.write(replacing.file, text)
+    renameSync(replacing.path, join(globalDir(host), ...file.split('/')))
+    rereadAll()
+  } else {
+    host.storage.write(file, text)
+    if (replacing && replacing.key !== key) removeNote(host, replacing)
+    reread(globalDir(host), file)
+  }
+  const saved = noteAt(globalDir(host), file)
   if (!saved) throw new Error('The note was saved but can\'t be read back')
   return saved
 }
 
-// plan.md → plan-2.md, plan-3.md…: the first file no note has.
-function freeFile(pool: Note[], file: string) {
-  const taken = new Set(pool.map((note) => note.file.toLowerCase()))
+// The note write_note replaces: the one of that name (letter case aside) with the reach asked for, or with the usual one.
+// What it can't tell it asks: whether a note with the other reach is meant, or which of two alike.
+function namesake(notes: Note[], name: string, scope: NoteScope, scopeGiven: boolean): Note | undefined {
+  const named = notes.filter((note) => note.name.toLowerCase() === name.toLowerCase())
+  const found = named.filter((note) => note.scope === scope)
+  if (!found.length && !scopeGiven && named[0]) {
+    const other = named[0].scope
+    throw new Error(`A note named "${named[0].name}" is already there, shared with ${other === 'global' ? 'all spaces' : 'some spaces'}: give scope "${other}" to replace it, or scope "${scope}" to make a second one`)
+  }
+  if (found.length > 1) throw new Error(`More than one note is named "${name}" (${found.map((note) => note.file).join(', ')}): pick another name`)
+  return found[0]
+}
+
+const onDisk = (host: ExtensionHost, file: string) => existsSync(join(globalDir(host), ...file.split('/')))
+
+// plan.md → plan-2.md, plan-3.md…: the first file nothing has.
+export function freeFile(host: ExtensionHost, pool: Note[], file: string) {
+  const taken = new Set(pool.map((note) => plainFile(note.file)))
   const stem = file.replace(/\.md$/i, '')
-  for (let i = 2; ; i++) if (!taken.has(`${stem}-${i}.md`.toLowerCase())) return `${stem}-${i}.md`
+  for (let i = 2; ; i++) {
+    const free = `${stem}-${i}.md`
+    if (!taken.has(plainFile(free)) && !onDisk(host, free)) return free
+  }
 }
 
 // A sub-folder a new note may be made in: plain names joined by /, nothing hidden or climbing out.
@@ -505,19 +664,21 @@ function folderName(folder: string | undefined): string {
   return parts.join('/')
 }
 
-// How a note's file is laid out, to keep when it's saved again.
-function readShape(note: Note): NoteShape {
+// A folder as the notes already in it have it: "daily" is the Daily that's there.
+const asSpelled = (pool: Note[], folder: string) => pool.find((note) => note.folder && sameFile(note.folder, folder))?.folder ?? folder
+
+// A note's file as it is now, or nothing if it went.
+function readNote(note: Note): ParsedNote | undefined {
   try {
-    const parsed = parseNote(readFileSync(note.path, 'utf8'), note.file)
-    if (parsed.frontMatter === false) return { noName: true, noDescription: true }
-    return { extra: parsed.extra, noName: parsed.noName, noDescription: parsed.noDescription, tight: parsed.tight }
+    return parseNote(readFileSync(note.path, 'utf8'), note.file)
   } catch {
-    return {}
+    return undefined
   }
 }
 
 export function removeNote(host: ExtensionHost, note: Note) {
   host.storage.remove(note.file)
+  reread(globalDir(host), note.file)
 }
 
 // A name no note in the scope has yet: Untitled, then Untitled 2, 3…
@@ -574,7 +735,7 @@ export function fuzzyMatches(text: string, query: string) {
 
 // The notes whose name, description or text holds every word of the query (letter case aside): names first (ones
 // starting with the query before the rest), then text. fuzzy: then notes whose name has the query's letters in order.
-export function searchNotes(notes: Note[], query: string, body: (note: Note) => string = bodyOf, fuzzy = false): Note[] {
+export function searchNotes(notes: Note[], query: string, body: (note: Note) => string = textOf, fuzzy = false): Note[] {
   const words = query.toLowerCase().split(/\s+/).filter(Boolean)
   if (!words.length) return notes
   const whole = words.join(' ')
@@ -678,14 +839,30 @@ export function frontMatterTags(extra: string[] | undefined): string[] {
   return found
 }
 
-type LinkIndex = { byName: Map<string, number[]>; byFile: Map<string, number[]>; byBase: Map<string, number[]> }
+// What going through every note asks of a note's text, worked out once per version of its file.
+const once = <T>(work: (parsed: ParsedNote) => T) => {
+  const done = new WeakMap<ParsedNote, T>()
+  return (parsed: ParsedNote): T => {
+    if (!done.has(parsed)) done.set(parsed, work(parsed))
+    return done.get(parsed)!
+  }
+}
+const linksOf = once((parsed) => linksIn(parsed.body))
+const allTagsOf = once((parsed) => [...new Set([...frontMatterTags(parsed.extra), ...tagsIn(parsed.body)])])
+// A note's links, from the text given, or its own.
+const linksFrom = (note: Note, body?: (note: Note) => string) => {
+  const parsed = body ? undefined : parsedOf.get(note)
+  return parsed ? linksOf(parsed) : linksIn((body ?? safeBody)(note))
+}
+
+type LinkIndex = { byName: Map<string, number[]>; byFile: Map<string, number[]>; byBase: Map<string, number[]>; found: Map<string, Note | undefined> }
 // The lookup tables resolveLink builds once per list of notes, so resolving every link in a list stays linear.
 const indexes = new WeakMap<Note[], LinkIndex>()
 
 function linkIndexOf(notes: Note[]): LinkIndex {
   let index = indexes.get(notes)
   if (index) return index
-  index = { byName: new Map(), byFile: new Map(), byBase: new Map() }
+  index = { byName: new Map(), byFile: new Map(), byBase: new Map(), found: new Map() }
   const add = (map: Map<string, number[]>, key: string, i: number) => {
     const list = map.get(key)
     if (list) list.push(i)
@@ -706,19 +883,21 @@ function linkIndexOf(notes: Note[]): LinkIndex {
 // is indexed on first use, so it mustn't change after.
 export function resolveLink(notes: Note[], target: string): Note | undefined {
   const wanted = target.trim().toLowerCase()
-  const { byName, byFile, byBase } = linkIndexOf(notes)
+  const { byName, byFile, byBase, found } = linkIndexOf(notes)
+  if (found.has(wanted)) return found.get(wanted)
   const hits = [...(byName.get(wanted) ?? []), ...(byFile.get(`${wanted}.md`) ?? []), ...(byFile.get(`${slugOf(target)}.md`) ?? []), ...(byBase.get(wanted) ?? [])]
-  if (!hits.length) return undefined
   hits.sort((a, b) => a - b)
-  return notes[hits.find((i) => notes[i]!.scope === 'space') ?? hits[0]!]
+  const note = hits.length ? notes[hits.find((i) => notes[i]!.scope === 'space') ?? hits[0]!] : undefined
+  found.set(wanted, note)
+  return note
 }
 
 // The notes that link to a note, by name.
-export function backlinksOf(notes: Note[], to: Note, body: (note: Note) => string = bodyOf): Note[] {
+export function backlinksOf(notes: Note[], to: Note, body?: (note: Note) => string): Note[] {
   return notes.filter((note) => {
     if (note.key === to.key) return false
     try {
-      return linksIn(body(note)).some((target) => resolveLink(notes, target)?.key === to.key)
+      return linksFrom(note, body).some((target) => resolveLink(notes, target)?.key === to.key)
     } catch {
       return false
     }
@@ -772,11 +951,12 @@ export function relinkEverywhere(host: ExtensionHost, from: Note, to: string, sa
       } catch {
         continue
       }
-      const head = /^---\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/.exec(text)?.[0] ?? ''
+      const head = frontMatterOf(text)
       const body = text.slice(head.length)
       const next = relink(body, (target) => resolveLink(notes, target)?.key === from.key, to)
       if (next === body) continue
       writeFileSync(note.path, head + next)
+      rereadAll()
       changed.add(note.path)
     }
   }
@@ -787,15 +967,17 @@ export function relinkEverywhere(host: ExtensionHost, from: Note, to: string, sa
  * The notes that name a note in their text without a [[link]] to it (Obsidian's unlinked mentions): its whole name, as
  * words, outside code and links. Names under 3 letters are too common to count.
  */
-export function mentionsOf(notes: Note[], to: Note, body: (note: Note) => string = bodyOf): Note[] {
+export function mentionsOf(notes: Note[], to: Note, body?: (note: Note) => string): Note[] {
   if (to.name.trim().length < 3) return []
   const escaped = to.name.trim().replace(/[.*+?^$()|[\]\\{}]/g, '\\$&')
   const name = new RegExp(`(?<![\\p{L}\\p{N}])${escaped}(?![\\p{L}\\p{N}])`, 'iu')
   return notes.filter((note) => {
     if (note.key === to.key) return false
     try {
-      const text = body(note)
-      if (linksIn(text).some((target) => resolveLink(notes, target)?.key === to.key)) return false
+      const text = (body ?? textOf)(note)
+      // Most notes don't name it at all.
+      if (!name.test(text)) return false
+      if (linksFrom(note, body).some((target) => resolveLink(notes, target)?.key === to.key)) return false
       return name.test(withoutCode(text).replace(/\[\[[^\]\n]*\]\]/g, ' '))
     } catch {
       return false
@@ -839,8 +1021,7 @@ export function passesFilters(note: Note, tags: string[], query: NoteQuery): boo
 /** A note's tags: its front matter's and its text's #tags, without repeats. */
 export function tagsOf(note: Note): string[] {
   try {
-    const parsed = parsedAt(note.path, note.file)
-    return [...new Set([...frontMatterTags(parsed.extra), ...tagsIn(parsed.body)])]
+    return allTagsOf(parsedOf.get(note) ?? parsedAt(note.path, note.file))
   } catch {
     return []
   }
@@ -857,7 +1038,7 @@ export const dayName = (at: number) => {
 }
 
 /** The notes kept in a Templates/ folder, by name. */
-export const templatesIn = (notes: Note[]) => notes.filter((note) => note.folder === TEMPLATES_DIR || note.folder?.startsWith(`${TEMPLATES_DIR}/`)).sort(byName)
+export const templatesIn = (notes: Note[]) => notes.filter((note) => sameFile(note.folder?.split('/')[0] ?? '', TEMPLATES_DIR)).sort(byName)
 
 /** A template's text for a new note: {{title}}, {{date}} and {{time}} filled in, as Obsidian's templates do. */
 export function fillTemplate(text: string, title: string, at: number): string {
@@ -897,7 +1078,8 @@ export function hitsIn(note: Note, query: string, maxHits = 3, maxChars = 200) {
 export const wordCount = (text: string) => text.match(/[\p{L}\p{N}][\p{L}\p{N}'’_-]*/gu)?.length ?? 0
 
 // written: the notes it copied, by path.
-export type ImportResult = { notes: number; attachments: number; skipped: number; written: string[] }
+// left: the notes it didn't.
+export type ImportResult = { notes: number; attachments: number; skipped: number; written: string[]; left: LeftOut }
 
 /**
  * Copies a folder of Markdown files (an Obsidian vault, a Bear or Notes export) into a notes folder, sub-folders kept,
@@ -912,19 +1094,29 @@ export function importFolder(from: string, to: string): ImportResult {
   const realTarget = realOf(target)
   const inside = (a: string, b: string) => a === b || a.startsWith(b + sep)
   if (inside(realTarget, source) || inside(source, realTarget)) throw new Error('Pick a folder outside the notes folder')
-  const result: ImportResult = { notes: 0, attachments: 0, skipped: 0, written: [] }
+  const result: ImportResult = { notes: 0, attachments: 0, skipped: 0, written: [], left: { over: 0, deep: 0 } }
   let seen = 0
+  let counted = 0
   const walk = (at: string, depth: number) => {
     for (const entry of readdirSync(at, { withFileTypes: true })) {
-      if (seen >= MAX_FILES) return
       if (entry.name.startsWith('.') || SKIPPED_DIRS.has(entry.name)) continue
+      // Past what's taken, the notes left are only counted.
+      const past = depth > MAX_DEPTH || seen >= MAX_FILES
+      if (past && ++counted > MAX_COUNTED) {
+        result.left.more = true
+        return
+      }
       const path = join(at, entry.name)
       if (entry.isDirectory()) {
-        if (depth < MAX_DEPTH) walk(path, depth + 1)
+        walk(path, depth + 1)
         continue
       }
       const note = /\.md$/i.test(entry.name)
       if (!entry.isFile() || (!note && !ATTACHMENT.test(entry.name))) continue
+      if (past) {
+        if (note) result.left[depth > MAX_DEPTH ? 'deep' : 'over']++
+        continue
+      }
       seen++
       const rel = relative(source, path)
       let dest = join(target, rel)
@@ -944,6 +1136,7 @@ export function importFolder(from: string, to: string): ImportResult {
     }
   }
   walk(source, 0)
+  rereadAll()
   return result
 }
 
