@@ -756,7 +756,7 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
     const own = chainOf(host, chat.id)[0]
     const ownId = hasSpaceNotes(own) ? own!.id : undefined
     const shared = sharedLabel(host, note, ownId)
-    const body = bodyOf(note)
+    const body = textOf(note)
     know(note.path, body)
     const doc = docOf(state)!
     doc.note = note

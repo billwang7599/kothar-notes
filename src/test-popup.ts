@@ -95,7 +95,9 @@ export async function startNotes(options: { now?: () => number } = {}) {
     handle({ type: 'chat.create', name })
     return core.chats().findLast((c) => c.name === name)!.id
   }
-  return { garage, chatId, global, space, panel, act, tool, handle, create, notesDir: join(garage, 'extensions', 'notes') }
+  // Every view of the popup sent so far; undefined for one that couldn't be drawn.
+  const views = () => shown().map((m) => (m.type === 'extension.panel' ? m.view : undefined))
+  return { garage, chatId, global, space, panel, act, tool, handle, create, views, notesDir: join(garage, 'extensions', 'notes') }
 }
 
 /** Every node in a view, the view first. */

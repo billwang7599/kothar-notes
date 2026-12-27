@@ -66,6 +66,17 @@ it('follows a note renamed meanwhile, in Kothar or outside it', async () => {
   expect(readdirSync(notesDir).filter((f) => f.endsWith('.md')).sort()).toEqual(['Beta.md', 'Delta.md'])
 })
 
+it('still draws a note whose file moves between two draws of the same moment', async () => {
+  const { handle, chatId, views, notesDir } = await twoNotes()
+  const draw = () => handle({ type: 'extension.panel.get', chatId, extension: 'notes', panel: 'notes' })
+  const before = views().length
+  draw()
+  renameSync(join(notesDir, 'Alpha.md'), join(notesDir, 'Delta.md'))
+  draw()
+  await until(() => views().length >= before + 2)
+  expect(views().slice(before).map((view) => view && editorIn(view)?.text)).toEqual(['alpha text', 'alpha text'])
+})
+
 it('keeps text typed in a note deleted meanwhile: with Undo after a delete here, as a note again after one elsewhere', async () => {
   const { act, alpha, from, file, notesDir } = await twoNotes()
   await act('delete', 'global:Alpha.md')
