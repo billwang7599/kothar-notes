@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { bodyOf, noteText, parseNote, saveNote, setSpaces } from './store.ts'
+import { bodyOf, noteText, parseNote, saveNote, setSpaces, unquoted } from './store.ts'
 import { folder } from './test-folder.ts'
 
 // Front matter written elsewhere (Obsidian, an editor) goes back as it came when a note is saved here.
@@ -58,4 +58,27 @@ it('saves a note from elsewhere whose name or description is longer than one mad
   // A new name still has to fit.
   expect(() => t.rename(t.named(long), `${long} and more`)).toThrow('at most 80')
   expect(() => saveNote(t.host, 'a', { name: 'New', description: 'word '.repeat(60), body: '' })).toThrow('at most 200')
+})
+
+it('reads a quoted name or description without its quotes, and keeps the file’s own until it’s changed', () => {
+  const PLAN = '---\nname: "Plan"\ndescription: \'It\'\'s "the" plan: v2\'\ntags: ["x"]\n---\nbody\n'
+  const t = folder({ 'plan.md': PLAN })
+  const note = t.named('Plan')
+  expect(note.description).toBe('It\'s "the" plan: v2')
+  t.save({ name: note.name, description: note.description, body: 'typed\n' }, note)
+  expect(t.all()['plan.md']).toBe(PLAN.replace('body\n', 'typed\n'))
+  t.rename(t.named('Plan'), 'Roadmap')
+  expect(t.all()['roadmap.md']).toContain('name: Roadmap\ndescription: \'It\'\'s "the" plan: v2\'\n')
+  // Quotes inside, on one end, or never closed are the name's own.
+  for (const own of ['Say "hi"', '"Hi" and "bye"', '"Hi', "Bill's", '"']) expect(unquoted(own)).toBe(own)
+  expect(unquoted('"a \\"b\\" c"')).toBe('a "b" c')
+  expect(unquoted('"\\x41"')).toBe('\\x41')
+  // Empty quotes name nothing: the file does.
+  expect(parseNote('---\nname: ""\n---\n\nx', 'My note.md').name).toBe('My note')
+})
+
+it('keeps quotes the user puts around a name', () => {
+  const t = folder({})
+  t.save({ name: '"Plan"', description: "'so called'", body: 'x\n' })
+  expect(t.named('"Plan"').description).toBe("'so called'")
 })
