@@ -7,11 +7,16 @@ The Notes extension for [Kothar](https://github.com/billwang7599/kothar), a desk
 - **Agents use notes only through tools** when you ask; nothing goes into their prompts.
 - **Import** a folder of Markdown notes.
 
-Kothar ships with this extension and turns it on for new installs, so there's nothing to install. It's a community
-extension: it uses only Kothar's public [extension API](https://github.com/billwang7599/kothar/blob/main/packages/extension-api/index.ts), the
-same one anyone's extension uses, and lives here so it can be worked on on its own.
+## Installing it
 
-`manifest.json` lists everything it does through that API (`uses`). Kothar shows that list in Settings.
+In Kothar 0.6.0 or later, open Settings → Marketplace, turn on Community extensions, and install Notes.
+It's a community extension: it uses only Kothar's public
+[extension API](https://github.com/billwang7599/kothar/blob/main/packages/extension-api/index.ts), the same one
+anyone's extension uses. `manifest.json` lists everything it does through that API (`uses`), and Kothar shows that
+list before you turn it on.
+
+Notes used to come with Kothar. An install from then is offered it once, with an Install button, and
+everything it saved (its settings and its files in Kothar's folder) is picked up again as it was.
 
 ## Working on it
 
