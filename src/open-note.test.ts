@@ -196,3 +196,23 @@ it('gives the list no heading while notes are pinned, so a narrow popup’s Back
   expect(viewsIn(side).find((v) => v.type === 'stack' && v.group === 'Pinned')).toBeDefined()
   expect(rowsOf(view, 'Pinned').map((r) => r.label)).toEqual(['Beta'])
 })
+
+it('shows “No notes yet” in a narrow popup too, until the first note and again after the last', async () => {
+  const { act, panel } = await startNotes()
+  // What a narrow popup shows: both sides without open, else the note (true) or the list (false).
+  const narrow = (view: ExtensionView) => (view.type === 'split' ? view.open : view.type)
+  const empty = (view: ExtensionView) => viewsIn(view).some((v) => v.type === 'empty' && v.title === 'No notes yet')
+  const none = await panel({ opened: true })
+  expect([narrow(none), empty(none)]).toEqual([undefined, true])
+
+  const first = await act('new', 'space')
+  expect([narrow(first), empty(first), !!editorIn(first)]).toEqual([true, false, true])
+  // Opened again, and searching: the list, as before.
+  expect(narrow(await panel({ opened: true }))).toBe(false)
+  const nothing = await act('search', 'zzz')
+  expect([narrow(nothing), empty(nothing)]).toEqual([false, false])
+  const listed = await act('search', '')
+
+  const gone = await act('delete', rowsOf(listed, 'Notes')[0]!.key)
+  expect([narrow(gone), empty(gone)]).toEqual([undefined, true])
+})

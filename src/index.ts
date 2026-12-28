@@ -1162,8 +1162,9 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
             type: 'split',
             side: side(chat, host, notes, state),
             main: main(host, chat, open, state, notes, values),
-            // A note the popup reopened by itself (quiet) leaves the list first when narrow.
-            open: !!open && !state.quiet,
+            // When narrow, Kothar shows one side: the list, or the open note, but not one the popup reopened by itself
+            // (quiet). With no notes at all it shows both (undefined), so "No notes yet" sits under New note.
+            open: notes.length ? !!open && !state.quiet : undefined,
           }
         },
         // Opened from its launcher or keys: the search starts empty and the last note shows quietly, as on a first look.
