@@ -5,7 +5,7 @@ import { until } from '@kothar/core/test-wait'
 import { notesIn, parseNote } from './index.ts'
 import { unshareSpace } from './store.ts'
 import { folder } from './test-folder.ts'
-import { buttonsIn, editorIn, rowsOf, startNotes } from './test-popup.ts'
+import { buttonsIn, editorIn, rowsOf, startNotes, viewsIn } from './test-popup.ts'
 
 // One folder holds every note; a note's spaces line says where it shows.
 
@@ -110,6 +110,13 @@ it('shares a note from its Shared with list, in place of its text, and lists an 
   view = await act('share', chatId)
   expect(switches()).toEqual(['All spaces: off', 'Shop: off', 'Other: off'])
   expect(readFileSync(join(notesDir, 'plan.md'), 'utf8')).toContain('spaces: []')
+  // Its buttons are a form's, drawn in the stack that holds the list and the button that opened it, so Kothar gives them
+  // Esc there: it does what Back to note does, and Notes stays open.
+  const holder = viewsIn(view).find((v) => v.type === 'stack' && v.children.some((child) => child.type === 'form'))
+  const form = viewsIn(view).find((v) => v.type === 'form')
+  expect(form).toMatchObject({ fields: [], submit: { label: 'Done', action: 'shared' }, cancel: { action: { name: 'shared' } } })
+  expect(rowsOf(holder!, 'Shared with')).toHaveLength(3)
+  expect(buttonsIn(holder!).map((b) => b.action.name)).toContain('sharing')
   // Done: the note's text shows again, and its row and button say Not shared.
   view = await act('shared')
   expect(editorIn(view)).toMatchObject({ label: 'Plan' })

@@ -660,8 +660,8 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
         ...(state.notice ? [{ type: 'text' as const, text: state.notice.text, tone: state.notice.tone, small: true }] : []),
         ...(pinned.length
           ? [
-              { type: 'heading' as const, text: 'Pinned', hint: 'Pinned notes stay on top' },
-              { type: 'list' as const, label: 'Pinned', items: pinned.map((note) => rowOf(note)), rename: RENAME_ROW },
+              // A named group, not a heading: Kothar names a narrow popup's Back button after the list's first heading.
+              { type: 'stack' as const, group: 'Pinned', children: [{ type: 'list' as const, label: 'Pinned', items: pinned.map((note) => rowOf(note)), rename: RENAME_ROW }] },
             ]
           : []),
         listing,
@@ -703,54 +703,41 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
 
   // The open note's spaces, each with a switch, in place of its text: All spaces (new ones too), then every space, this
   // one marked. Home isn't one: it sees every note. It stays open across switches until Done.
-  const sharingList = (host: ExtensionHost, note: Note, ownId: string | undefined, share: string): ExtensionView => {
+  // Its buttons are a form's, with no fields: Kothar gives a form Esc anywhere in the stack that holds it, so Esc closes
+  // this list and not all of Notes. Drawn in the header's own stack, so the button that opened it counts too.
+  const sharingList = (host: ExtensionHost, note: Note, ownId: string | undefined, share: string): ExtensionView[] => {
     const all = note.spaces === 'all'
-    return {
-      type: 'stack',
-      gap: 'normal',
-      children: [
-        {
-          type: 'row',
-          justify: 'between',
-          children: [
-            { type: 'heading', text: 'Shared with' },
-            { type: 'button', label: 'Done', variant: 'primary', action: { name: 'shared' } },
-          ],
-        },
-        { type: 'text', text: 'Agents in these spaces can read it. Home sees every note.', tone: 'muted', small: true },
-        {
-          type: 'list',
-          label: 'Shared with',
-          grouped: true,
-          items: [
-            {
-              key: 'all',
-              label: 'All spaces',
-              description: 'New spaces too',
-              button: { label: 'All spaces', switch: true, pressed: all, action: { name: share, value: 'all' } },
-            },
-            ...spacesOf(host).map((space) => ({
-              key: space.id,
-              label: space.name,
-              ...(space.id === ownId && { badges: [{ text: 'This space', tone: 'muted' as const }] }),
-              button: { label: space.name, switch: true, pressed: all || (note.spaces as string[]).includes(space.id), action: { name: share, value: space.id } },
-            })),
-          ],
-        },
-      ],
-    }
+    return [
+      { type: 'heading', text: 'Shared with' },
+      { type: 'text', text: 'Agents in these spaces can read it. Home sees every note.', tone: 'muted', small: true },
+      {
+        type: 'list',
+        label: 'Shared with',
+        grouped: true,
+        items: [
+          {
+            key: 'all',
+            label: 'All spaces',
+            description: 'New spaces too',
+            button: { label: 'All spaces', switch: true, pressed: all, action: { name: share, value: 'all' } },
+          },
+          ...spacesOf(host).map((space) => ({
+            key: space.id,
+            label: space.name,
+            ...(space.id === ownId && { badges: [{ text: 'This space', tone: 'muted' as const }] }),
+            button: { label: space.name, switch: true, pressed: all || (note.spaces as string[]).includes(space.id), action: { name: share, value: space.id } },
+          })),
+        ],
+      },
+      { type: 'form', key: `sharing:${note.key}`, fields: [], submit: { label: 'Done', action: 'shared' }, cancel: { label: 'Back to note', action: { name: 'shared' } } },
+    ]
   }
 
   const main = (host: ExtensionHost, chat: ChatDetail, note: Note | undefined, state: PopupState, notes: Note[], values: ExtensionValues): ExtensionView => {
     if (!note) {
-      // The popup's one empty state: Pick a note, or New note when there are none.
+      // The popup's one empty state. New note is beside it, over the list.
       if (notes.length) return { type: 'empty', title: 'Pick a note', text: 'Or make a new one with New note.' }
-      return {
-        type: 'empty',
-        title: 'No notes yet',
-        text: 'Write one, or import a folder of Markdown notes from Actions.',
-        action: { type: 'button', label: 'New note', action: { name: 'new', value: ownOf(host, chat) ? 'space' : 'global' } },
-      }
+      return { type: 'empty', title: 'No notes yet', text: 'Press New note to write your first, or import a folder of Markdown notes from Actions.' }
     }
     const context = inContext(host, chat, note)
     const own = chainOf(host, chat.id)[0]
@@ -812,7 +799,7 @@ export function createNotesExtension({ pollMs = 2000, now = () => Date.now() }: 
         },
       ],
     }
-    if (state.sharing === note.key) return { type: 'stack', gap: 'normal', children: [header, sharingList(host, note, ownId, on('share'))] }
+    if (state.sharing === note.key) return { type: 'stack', gap: 'normal', children: [{ type: 'stack', gap: 'normal', children: [header, ...sharingList(host, note, ownId, on('share'))] }] }
     // The name renames in place on the heading; the one-line description, shown on hovering it, is edited here.
     const describe: ExtensionView[] = [
       ...(state.renameError ? [{ type: 'text' as const, text: state.renameError, tone: 'error' as const }] : []),

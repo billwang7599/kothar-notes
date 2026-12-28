@@ -445,7 +445,7 @@ it('never deletes a note whose name only shares the file of the name asked for',
   expect(existsSync(join(dir, 'c-tests.md'))).toBe(true)
 })
 
-it('says there are no notes once, in the main pane with New note, and keeps the search and an empty list', async () => {
+it('says there are no notes once, in the main pane, with one New note button, and keeps the search and an empty list', async () => {
   const { create, panel } = await start()
   const app = create('App')
   const view = await panel(app)
@@ -453,7 +453,9 @@ it('says there are no notes once, in the main pane with New note, and keeps the 
   expect(text.split('No notes yet').length - 1).toBe(1)
   expect(text).not.toContain('"empty":"No notes yet"')
   const split = view as Extract<ExtensionView, { type: 'split' }>
-  expect(split.main).toMatchObject({ type: 'empty', title: 'No notes yet', action: { label: 'New note', action: { name: 'new', value: 'space' } } })
+  expect(split.main).toMatchObject({ type: 'empty', title: 'No notes yet', text: expect.stringContaining('Press New note') })
+  expect(viewsIn(view as ExtensionView).filter((v) => v.type === 'button' && v.label === 'New note')).toHaveLength(1)
+  expect(text.split('"label":"New note"').length - 1).toBe(1)
   expect(JSON.stringify(split.side)).toContain('"type":"search"')
 })
 

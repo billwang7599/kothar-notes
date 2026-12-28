@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { expect, it } from 'vitest'
 import type { ExtensionView } from '@kothar/extension-api'
 import { missingFrom } from './index.ts'
-import { asSent, buttonsIn, editorIn, startNotes, textsIn, until, viewsIn } from './test-popup.ts'
+import { asSent, buttonsIn, editorIn, rowsOf, startNotes, textsIn, until, viewsIn } from './test-popup.ts'
 
 // What's typed, renamed or pasted in a note stays with that note, whichever one is open by the time it arrives.
 
@@ -185,4 +185,14 @@ it('measures how much of a version a text lacks', () => {
   expect(missingFrom('alpha beta', 'alpha')).toBe(5)
   expect(missingFrom('aaa', 'aa')).toBe(1)
   expect(missingFrom('one two three', 'one three')).toBe(4)
+})
+
+it('gives the list no heading while notes are pinned, so a narrow popup’s Back doesn’t say Pinned', async () => {
+  const { act } = await twoNotes()
+  const view = await act('pin', 'global:Beta.md')
+  const side = view.type === 'split' ? view.side : view
+  // Kothar names Back after the side's first heading.
+  expect(viewsIn(side).filter((v) => v.type === 'heading')).toEqual([])
+  expect(viewsIn(side).find((v) => v.type === 'stack' && v.group === 'Pinned')).toBeDefined()
+  expect(rowsOf(view, 'Pinned').map((r) => r.label)).toEqual(['Beta'])
 })

@@ -80,7 +80,7 @@ export type ParsedNote = {
   pinned?: boolean
   // Left out: every space (no spaces line, or `spaces: all`).
   spaces?: string[]
-  // A name or description written over several lines, as it was: saved back like that until it's changed.
+  // A name or description written over several lines or in quotes, as it was: saved back like that until it's changed.
   nameLines?: string[]
   descriptionLines?: string[]
   // What the file had, so saving it changes no more than it must: no front matter at all, no name or description
@@ -124,8 +124,8 @@ export function parseNote(text: string, file: string): ParsedNote {
   for (const { key, value, lines } of entries) {
     if (key === 'name' || key === 'description') {
       // Read twice, the last one counts, as in YAML.
-      fields[key] = lines.length > 1 ? blockText(value, lines.slice(1)) : value
-      kept[`${key}Lines`] = lines.length > 1 ? lines : undefined
+      fields[key] = lines.length > 1 ? blockText(value, lines.slice(1)) : unquoted(value)
+      kept[`${key}Lines`] = lines.length > 1 || fields[key] !== value ? lines : undefined
     } else if (key === 'spaces') {
       fields.spaces = value
       listed = lines.slice(1).flatMap((line) => (/^\s*-\s+\S/.test(line) ? [line.replace(/^\s*-\s+/, '')] : []))
@@ -154,6 +154,21 @@ export function parseNote(text: string, file: string): ParsedNote {
 
 // A value written over several lines, as one: YAML's block text (after | or >) or a plain one carried on below its key.
 const blockText = (first: string, below: string[]) => oneLine([first.replace(/^[|>][+\-\d]*(?=\s|$)/, ''), ...below.filter((line) => /^\s/.test(line))].join(' '))
+
+/** A value without the quotes YAML allows around it ("Plan", 'Plan'); one that isn't quoted whole stays as it is. */
+export function unquoted(value: string): string {
+  if (/^'(?:[^']|'')*'$/.test(value)) return oneLine(value.slice(1, -1).replaceAll("''", "'"))
+  if (!/^"(?:[^"\\]|\\.)*"$/.test(value)) return value
+  try {
+    return oneLine(JSON.parse(value))
+  } catch {
+    // An escape only YAML has: the words as they're written.
+    return oneLine(value.slice(1, -1))
+  }
+}
+
+// A value as front matter has it: one whose own quotes would be read as YAML's goes in quotes.
+const written = (value: string) => (unquoted(value) === value ? value : JSON.stringify(value))
 
 /** A file's front matter as it is, with its marks, or nothing. */
 export const frontMatterOf = (text: string) => /^---\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/.exec(text)?.[0] ?? ''
@@ -187,8 +202,8 @@ export type NoteShape = {
 export function noteText(name: string, description: string, body: string, exact = false, shape: NoteShape = {}) {
   const text = exact ? body : body.replace(/^\n+/, '').replace(/\s*$/, '\n')
   const lines = [
-    ...(shape.nameLines ?? (shape.noName ? [] : [`name: ${oneLine(name)}`])),
-    ...(shape.descriptionLines ?? (shape.noDescription && !oneLine(description) ? [] : [`description: ${oneLine(description)}`])),
+    ...(shape.nameLines ?? (shape.noName ? [] : [`name: ${written(oneLine(name))}`])),
+    ...(shape.descriptionLines ?? (shape.noDescription && !oneLine(description) ? [] : [`description: ${written(oneLine(description))}`])),
     ...(shape.pinned ? ['pinned: true'] : []),
     ...(shape.spaces && shape.spaces !== 'all' ? [`spaces: [${shape.spaces.join(', ')}]`] : []),
     ...(shape.extra ?? []),
